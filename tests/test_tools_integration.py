@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
@@ -76,6 +78,7 @@ async def test_status_connected() -> None:
     body = json.loads(_text(await mcp.call_tool("portainer_status", {})))
     assert body == {
         "connected": True,
+        "authenticated": True,
         "url": "https://portainer.test",
         "version": "2.19.0",
         "instance_id": "inst-1",
@@ -276,12 +279,13 @@ class _ScanClient:
 async def test_stack_logs_errors_partial_failure() -> None:
     mcp = FastMCP("t")
     containers.register(mcp)
-    # "aaaaaaaaaaaa0000"[:12] == "aaaaaaaaaaaa" — the web container's fetch fails.
-    client_mod._client = _ScanClient("aaaaaaaaaaaa")  # type: ignore[assignment]
+    # The web container's fetch fails.
+    client_mod._client = _ScanClient("aaaaaaaaaaaa0000")  # type: ignore[assignment]
     body = json.loads(
         _text(await mcp.call_tool("portainer_stack_logs_errors", {"stack_name": "demo"}))
     )
     assert body["containers_failed"] == 1
+    assert body["failed"] == ["demo_web.1"]
     assert body["containers_scanned"] == 1  # the surviving container
     assert body["total_errors"] == 1  # the " 500 " line in demo_api
     assert "demo_api.1" in body["containers"]
@@ -291,7 +295,15 @@ async def test_stack_logs_errors_partial_failure() -> None:
 # --- logs_grep ReDoS guard -------------------------------------------------------
 
 
-class _GrepClient:
+class _StreamsRequests:
+    """Serves ``client.stream()`` from the fake's own ``request()``."""
+
+    @asynccontextmanager
+    async def stream(self, method: str, path: str, **kwargs: Any) -> AsyncIterator[httpx.Response]:
+        yield await self.request(method, path, **kwargs)  # type: ignore[attr-defined]
+
+
+class _GrepClient(_StreamsRequests):
     async def request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         return httpx.Response(200, content=b"line one\nline two\n")
 
@@ -313,8 +325,8 @@ async def test_logs_grep_rejects_overlong_pattern() -> None:
 
 
 async def test_logs_grep_times_out_safely(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Force the scan deadline to 0 so the wait_for path fires deterministically
-    # without running a real catastrophic regex (no thread-hang risk).
+    # A deadline of 0 fires deterministically; test_tool_fixes.py runs a real
+    # catastrophic pattern.
     monkeypatch.setattr(containers, "_GREP_SCAN_TIMEOUT", 0.0)
     mcp = FastMCP("t")
     containers.register(mcp)
@@ -349,7 +361,7 @@ async def test_container_logs_returns_json_envelope() -> None:
 # --- output cap keeps JSON valid --------------------------------------------------
 
 
-class _HugeLogClient:
+class _HugeLogClient(_StreamsRequests):
     """One container whose logs blow well past the output cap."""
 
     async def get(self, path: str, **kwargs: Any) -> Any:
@@ -390,7 +402,7 @@ async def test_logs_grep_truncated_output_is_valid_json() -> None:
 # --- laravel_tinker backend matching ----------------------------------------------
 
 
-class _TinkerClient:
+class _TinkerClient(_StreamsRequests):
     """Fake client driving the two-step exec flow for laravel_tinker."""
 
     def __init__(self, names: list[str]) -> None:
@@ -602,7 +614,7 @@ async def test_volumes_networks_images_filters_forwarded() -> None:
 # --- container_exec end-to-end ----------------------------------------------------
 
 
-class _ExecClient:
+class _ExecClient(_StreamsRequests):
     """Fake client for the dedicated container_exec two-step flow."""
 
     def __init__(self) -> None:
@@ -676,6 +688,9 @@ class _MutatingClient:
     def __init__(self) -> None:
         self.params: dict[str, Any] | None = None
         self.body: dict[str, Any] | None = None
+
+    async def get(self, path: str, **kwargs: Any) -> Any:
+        return {"Name": path.rsplit("/", 1)[1]}  # the volume exists
 
     async def delete(self, path: str, **kwargs: Any) -> Any:
         self.params = kwargs.get("params")
@@ -1080,7 +1095,11 @@ class _DeployClient:
         raise httpx.HTTPStatusError(
             "not swarm",
             request=httpx.Request("GET", "https://x"),
-            response=httpx.Response(503, request=httpx.Request("GET", "https://x")),
+            response=httpx.Response(
+                503,
+                json={"message": "This node is not a swarm manager. Use docker swarm init"},
+                request=httpx.Request("GET", "https://x"),
+            ),
         )
 
     async def post(self, path: str, **kwargs: Any) -> Any:
@@ -1318,7 +1337,7 @@ async def test_containers_list_rejects_bad_stack_filter() -> None:
 # --- container_logs: since / timestamps -------------------------------------------
 
 
-class _LogParamsClient:
+class _LogParamsClient(_StreamsRequests):
     def __init__(self) -> None:
         self.params: dict[str, Any] | None = None
 

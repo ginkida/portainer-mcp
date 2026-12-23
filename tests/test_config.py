@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from portainer_mcp.config import Config, laravel_tools_enabled
+from portainer_mcp.config import Config, laravel_tools_enabled, read_only_mode
 
 
 def test_defaults() -> None:
@@ -152,3 +152,41 @@ def test_laravel_tools_flag(
     if value is not None:
         monkeypatch.setenv("PORTAINER_ENABLE_LARAVEL_TOOLS", value)
     assert laravel_tools_enabled() is expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("true", True), (" 1 ", True), ("YES", True), ("", False), ("false", False), ("0", False)],
+)
+def test_read_only_flag(monkeypatch: pytest.MonkeyPatch, raw: str, expected: bool) -> None:
+    monkeypatch.setenv("PORTAINER_READ_ONLY", raw)
+    assert read_only_mode() is expected
+
+
+def test_read_only_typo_fails_instead_of_granting_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert read_only_mode() is False  # unset
+    monkeypatch.setenv("PORTAINER_READ_ONLY", "ture")
+    with pytest.raises(ValueError, match="PORTAINER_READ_ONLY"):
+        read_only_mode()
+
+
+_USERINFO = "proxy:" + "hunter2"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"https://{_USERINFO}@portainer.test",
+        f"https://{_USERINFO}@portainer.test/api",
+        "https://hunter2@portainer.test:9443",
+        f"https://{_USERINFO}/x@portainer.test",  # an unescaped "/" ends the authority early
+        f"{_USERINFO}@portainer.test",  # no scheme
+    ],
+)
+def test_url_with_credentials_is_rejected_without_echoing_them(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    monkeypatch.setenv("PORTAINER_URL", url)
+    with pytest.raises(ValueError, match="must not contain credentials") as excinfo:
+        Config()
+    assert "hunter2" not in str(excinfo.value)

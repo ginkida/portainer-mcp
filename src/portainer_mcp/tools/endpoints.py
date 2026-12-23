@@ -6,6 +6,7 @@ from mcp.server.fastmcp import FastMCP
 
 from ..client import get_client
 from ..errors import tool_error_handler, validate_id
+from .hints import READ
 
 _ENDPOINT_SAFE_FIELDS = {
     "Id", "Name", "Type", "URL", "Status", "GroupId", "PublicURL",
@@ -19,7 +20,7 @@ _SNAPSHOT_DROP_FIELDS = frozenset({"DockerSnapshotRaw", "SnapshotRaw"})
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_endpoints_list() -> str:
         """List all Portainer environments (endpoints)."""
@@ -37,7 +38,7 @@ def register(mcp: FastMCP) -> None:
             })
         return json.dumps(result, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_endpoint_inspect(endpoint_id: int) -> str:
         """Get details of a specific Portainer environment (endpoint).

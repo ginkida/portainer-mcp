@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import os
-import re
 import subprocess
 import time
 from collections.abc import AsyncIterator, Callable, Iterable
@@ -18,8 +18,12 @@ from mcp.server.fastmcp import FastMCP
 
 import portainer_mcp.client as client_mod
 from portainer_mcp.config import get_config
-from portainer_mcp.server import create_server
+from portainer_mcp.server import create_server as _build_server
 from portainer_mcp.tools import containers, logs, swarm
+
+# Tools look the client and config up per call, so one server per flag serves every
+# test; building 50+ tool schemas for each took most of the suite's time.
+create_server = functools.cache(_build_server)
 
 _TS = "2026-09-07T10:00:00.500000001Z"
 _SINCE = "2026-09-07T10:00:00.5Z"
@@ -397,7 +401,7 @@ async def test_window_idle_timeout_keeps_lines_and_closes_stream(
 
     body = await asyncio.wait_for(
         _call(create_server(enable_laravel_tools=False), tool, **args, since=_SINCE, until=_UNTIL),
-        timeout=1.0,
+        timeout=10.0,  # only guards against a hang
     )
 
     assert "error" not in body and "stream_error" not in body
@@ -439,7 +443,7 @@ async def test_window_silent_stream_waits_for_call_deadline(
             create_server(enable_laravel_tools=False), "service_logs", service_id="web",
             since=_SINCE, until=_UNTIL,
         ),
-        timeout=1.0,
+        timeout=10.0,  # only guards against a hang
     )
 
     assert "error" not in body and "stream_error" not in body
@@ -628,7 +632,10 @@ async def test_window_stream_failure_keeps_scanned_lines_or_returns_error(
     elif failure == "read-error":
         assert body == {
             "error": "Connection error",
-            "details": f"Cannot reach Portainer server: {redacted}",
+            "details": (
+                f"No complete answer from Portainer: ReadError: {redacted} "
+                f"(GET /api/endpoints/1/docker{path})"
+            ),
         }
     else:
         assert body == {"error": "Unexpected response from Portainer", "details": redacted}
@@ -980,6 +987,7 @@ async def test_legacy_grep_stack_and_laravel_preserve_tail_and_output(http: _Moc
     assert http.requests[-1].url.params["tail"] == "1000"
     http.replies["/containers/app/exec"] = httpx.Response(201, json={"Id": "file"})
     http.stream("/exec/file/start", _frame(b"production.ERROR: file error\n"))
+    http.replies["/exec/file/json"] = httpx.Response(200, json={"ExitCode": 0})
     laravel = await _call(mcp, "laravel_errors", stack_name="demo", tail=5_000)
     assert laravel == {
         "stack": "demo",
@@ -994,14 +1002,15 @@ async def test_legacy_grep_stack_and_laravel_preserve_tail_and_output(http: _Moc
             }
         },
     }
-    assert json.loads(http.requests[-2].content)["Cmd"][2].endswith("tail -200")
+    assert json.loads(http.requests[-3].content)["Cmd"][2].endswith("tail -200")
 
 
 async def test_grep_window_regex_deadline_closes_response(
     http: _MockPortainer,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("portainer_mcp.tools.containers._GREP_SCAN_TIMEOUT", 0.0)
+    monkeypatch.setattr(containers, "_GREP_SCAN_TIMEOUT", 0.0)
+    monkeypatch.setattr(containers, "_GREP_BATCH_LINES", 128)
     wire = http.stream("/containers/app/logs", _line("ERROR") * 256, b"unread")
     body = await _call(
         create_server(enable_laravel_tools=False),
@@ -1106,7 +1115,7 @@ async def test_cancellation_at_stream_eof_releases_pool_slot(
         )
     )
     try:
-        await asyncio.wait_for(closing.wait(), timeout=1.0)
+        await asyncio.wait_for(closing.wait(), timeout=10.0)
         task.cancel()
         await asyncio.sleep(0)  # Deliver cancellation while the close is paused.
         release.set()
@@ -1147,6 +1156,7 @@ async def test_service_since_only_keeps_docker_tail_and_legacy_envelope(
         "tail": expected,
         "since": "1788775200",
         "truncated": False,
+        "tail_limited": True,  # the period may hold more than the tail
         "total_chars": len(expected_logs),
         "logs": expected_logs,
     }
@@ -1194,18 +1204,19 @@ async def test_grep_regex_timeout_keeps_completed_batches_with_one_budget(
     now = 50.0
     timeouts: list[float] = []
 
-    async def scan(regex: re.Pattern[str], lines: list[str], timeout: float) -> list[int]:
+    async def scan(_: Any, lines: list[str], timeout: float) -> list[int]:
         nonlocal now
         timeouts.append(timeout)
         now += 2
         if timeout < 2:
             raise containers._GrepTimeout
-        return [index for index, line in enumerate(lines) if regex.search(line)]
+        return [index for index, line in enumerate(lines) if "keep" in line]
 
     clock = SimpleNamespace(time_ns=time.time_ns, monotonic=lambda: now)
     monkeypatch.setattr(containers, "time", clock)
     monkeypatch.setattr(logs, "time", clock)
-    monkeypatch.setattr(containers, "_grep_indices", scan)
+    monkeypatch.setattr(containers._RegexSearch, "indices", scan)
+    monkeypatch.setattr(containers, "_GREP_BATCH_LINES", 128)
     first = "2026-09-07T10:00:00.600000000Z"
     second = "2026-09-07T10:00:00.900000000Z"
     wire = http.stream(

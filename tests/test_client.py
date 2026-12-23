@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 
 import httpx
 import pytest
@@ -590,3 +590,153 @@ async def test_non_json_200_body_raises_descriptive_error() -> None:
         await client.close()
     msg = str(excinfo.value)
     assert "text/html" in msg and "/api/stacks" in msg and "Sign in" in msg
+
+
+# --- login failures -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("login", "said"),
+    [
+        (httpx.Response(200, html="<html>sso</html>"), "non-JSON 200"),
+        (httpx.Response(200, json={"access": "canary"}), "without a jwt"),
+        (httpx.Response(200, json={"jwt": ""}), "without a jwt"),
+        (httpx.Response(200, json=["canary"]), "without a jwt"),
+        (httpx.Response(200), "without a jwt"),
+    ],
+)
+async def test_unusable_login_body_is_reported_and_not_committed(
+    login: httpx.Response, said: str
+) -> None:
+    from portainer_mcp.errors import PortainerResponseError
+
+    client = build_client(lambda request: login)
+    try:
+        with pytest.raises(PortainerResponseError, match=said) as excinfo:
+            await client.get("/api/endpoints")
+    finally:
+        await client.close()
+    assert "canary" not in str(excinfo.value)
+    assert client._jwt is None and client._auth_version == 0
+
+
+def _async_client(
+    handler: Callable[[httpx.Request], Coroutine[None, None, httpx.Response]],
+) -> PortainerClient:
+    client = PortainerClient()
+    client._http = httpx.AsyncClient(
+        base_url="https://portainer.test", transport=httpx.MockTransport(handler)
+    )
+    return client
+
+
+@pytest.mark.parametrize("reject", [False, True], ids=["timeout", "rejected"])
+async def test_waiting_calls_share_one_failed_login(reject: bool) -> None:
+    logins = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal logins
+        assert request.url.path == "/api/auth"
+        logins += 1
+        await asyncio.sleep(0)
+        if reject:
+            return httpx.Response(422, json={"message": "Invalid credentials"})
+        raise httpx.ConnectTimeout("")
+
+    client = _async_client(handler)
+    expected = httpx.HTTPStatusError if reject else httpx.ConnectTimeout
+    try:
+        results = await asyncio.gather(
+            *[client.get("/api/read") for _ in range(5)], return_exceptions=True
+        )
+        assert logins == 1
+        errors = [r for r in results if isinstance(r, httpx.HTTPError)]
+        assert [type(e) for e in errors] == [expected] * 5
+        assert len({id(e) for e in errors}) == 5  # no traceback shared between callers
+        assert all(e.request.url.path == "/api/auth" for e in errors)
+        # A call made after the failure is a new attempt, not the old answer.
+        with pytest.raises(expected):
+            await client.get("/api/read")
+        assert logins == 2
+    finally:
+        await client.close()
+
+
+async def test_waiting_calls_share_one_failed_refresh() -> None:
+    logins = reads = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal logins, reads
+        if request.url.path == "/api/auth":
+            logins += 1
+            while logins == 2 and reads < 4:
+                await asyncio.sleep(0)
+            await asyncio.sleep(0.01)  # let every rejected call reach the lock
+            if logins == 2:
+                raise httpx.ConnectTimeout("")
+        elif request.url.path == "/api/read":
+            reads += 1
+            return httpx.Response(401 if reads <= 4 else 200, json={})
+        return _auth_ok(request) or httpx.Response(404)
+
+    client = _async_client(handler)
+    try:
+        await client._ensure_auth()
+        results = await asyncio.gather(
+            *[client.get("/api/read") for _ in range(4)], return_exceptions=True
+        )
+        assert [type(r) for r in results] == [httpx.ConnectTimeout] * 4
+        assert logins == 2
+        assert await client.get("/api/read") == {}  # the old JWT is still in place
+    finally:
+        await client.close()
+
+
+async def test_cancelled_login_does_not_fail_the_waiting_calls() -> None:
+    logins = 0
+    started = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal logins
+        if request.url.path == "/api/auth":
+            logins += 1
+            if logins == 1:
+                started.set()
+                await asyncio.Event().wait()
+        return _auth_ok(request) or httpx.Response(200, json={"ok": True})
+
+    client = _async_client(handler)
+    try:
+        first = asyncio.create_task(client.get("/api/read"))
+        await started.wait()
+        second = asyncio.create_task(client.get("/api/read"))
+        await asyncio.sleep(0)
+        first.cancel()
+        assert await second == {"ok": True}
+        assert logins == 2
+    finally:
+        await client.close()
+
+
+async def test_stream_read_error_names_its_request() -> None:
+    """Log and exec bodies are read off the transport, where httpx does not
+    attach the request; without it a lost log read looks like a lost exec."""
+
+    class _Broken(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            raise httpx.ReadError("gone")
+            yield b""
+
+    client = build_client(
+        lambda request: _auth_ok(request) or httpx.Response(200, stream=_Broken())
+    )
+    try:
+        with pytest.raises(httpx.ReadError) as excinfo:
+            async with client.stream("POST", "/api/exec") as resp:
+                assert isinstance(resp.stream, httpx.AsyncByteStream)
+                async for _ in resp.stream:
+                    pass
+    finally:
+        await client.close()
+    assert excinfo.value.request.method == "POST"
+    assert excinfo.value.request.url.path == "/api/exec"

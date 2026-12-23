@@ -15,7 +15,7 @@ P = ParamSpec("P")
 
 
 class PortainerResponseError(RuntimeError):
-    """Portainer answered 2xx with a body that is not JSON.
+    """Portainer answered 2xx with a body that is not JSON (or not the API's).
 
     The realistic trigger is a reverse proxy or SSO gateway in front of
     Portainer answering with an HTML login/error page: the HTTP status says
@@ -23,42 +23,113 @@ class PortainerResponseError(RuntimeError):
     user sees *what* came back instead of a generic "Internal error".
     """
 
+REDACTED = "[REDACTED]"
+
 # Redacts the most common secret shapes from audit-log previews so credentials
 # passed inside an exec command / tinker snippet never land in stderr logs.
 # Covered shapes: Authorization headers, bare bearer tokens, KEY=value /
 # KEY: value (including suffixed keys like SECRET_ACCESS_KEY and quoted values
-# with spaces), --password flags, and connection-string credentials.
+# with spaces), quoted keys (JSON, PHP and Python literals), --password-like
+# flags in a command line or an argument list, connection-string credentials
+# and htpasswd hashes.
 # Known residual gaps (deliberate, to avoid mangling ordinary commands and
 # prose like "CSRF token expired" or "find . -print"): bare space-separated
 # pairs ("password hunter2") and glued short flags ("mysql -pSECRET").
-# IMPORTANT: keep every wildcard in this pattern bounded or anchored. A
+# IMPORTANT: keep every wildcard in these patterns bounded or anchored. A
 # leading `\w*` (or an unbounded `\w*` between the keyword and `[=:]`) makes
 # re.sub backtrack quadratically on long secret-free / keyword-run text —
 # measured 100x slowdowns. The `{0,64}` suffix bound keeps scanning linear
-# while still covering long key names like SECRET_ACCESS_KEY_ID.
+# while still covering long key names like SECRET_ACCESS_KEY_ID. The value
+# patterns run to a delimiter instead: each one always matches once started,
+# and the search resumes after it.
+_QUOTED = (
+    r"(?:\\\"[^\"]*\"|\\'[^']*'"  # escaped inside a shell string: \"value\"
+    r"|\"[^\"\\]*(?:\\[\s\S][^\"\\]*)*\""
+    r"|'[^'\\]*(?:(?:\\[\s\S]|'')[^'\\]*)*'"  # '' is YAML's escaped quote
+    r"|\\?[\"'][^\n]*)"  # never closed: the rest of the line
+)
+# An unquoted word; a quote that closes an *enclosing* string is left out.
+_WORD = r"(?:[^\s\"']\S*?(?=\\?[\"'](?:[\]});]{0,8}(?:,|\s|$))|\s|$))"
+# A list or an object; the quotes inside belong to it, not to the text around.
+_BRACKETED = r"(?:(?!\[REDACTED\])(?:\[[^\[\]\n]*\]|\{[^{}\n]*\}|[\[{])\S*)"
+# `Bearer <token>`: the scheme is not the secret, the next word is.
+_SCHEME = r"(?:(?:bearer|basic|digest|token)[ \t]{1,16}(?!-))"
+# A shell word may go on after a quote closes: 'two'words, "a"'b'.
+_SHELL_WORD = (
+    rf"(?:{_QUOTED}(?:[^\s\"',;)\]}}\\]|\"[^\"\s]*\"|'[^'\s]*'"
+    # 'it'\''s': the shell's way to put a quote inside a quoted word; JSON
+    # doubles the backslash.
+    r"|\\{1,2}'(?=')'[^'\n]*'|\\\"(?=\")\"[^\"\n]*\")*"
+    rf"|{_BRACKETED}|{_SCHEME}?{_WORD})"
+)
+# Not a value but a reference to one (or a mask already in place). `$name` in
+# lower case is left out: in a PHP or shell literal that is as likely a value.
+_KEPT = (
+    r"(?-i:\[REDACTED\]|\$\$?(?:\{[A-Za-z_]\w{0,255}\}|[A-Z_][A-Z0-9_]{0,255})"
+    r"|/run/secrets/[\w.\-]{1,128})"
+)
+_NOT_KEPT = rf"(?!\\?[\"']?{_SCHEME}?{_KEPT}(?:\\?[\"']){{0,3}}(?:[)\]}};\s]|,\s|,?$))"
+_EQUALS = r"(?:=+>|=+(?![=>]))"
 _SECRET_RE = re.compile(
     r"(?i)(?:"
-    r"authorization\s*:\s*bearer\s+\S+"
+    rf"authorization\s*[:=]\s*(?!(?:[\w\-]{{1,32}}[ \t]{{1,16}})?{_KEPT}(?:[\"'\s]|$))"
+    rf"(?:(?:[\w\-]{{1,32}}[ \t]{{1,16}})?{_QUOTED}|[^\s\"'][^\"'\r\n]*)"
     r"|\bbearer\s+[a-z0-9._~+/=-]{8,}"
-    r"|(?:api[_-]?key|secret|token|password|passwd|pwd)\w{0,64}\s*[=:]\s*"
-    r"(?:\"[^\"]*\"|'[^']*'|\S+)"
-    r"|(?:^|(?<=\s))--password[= ]\S+"
+    r"|(?:"
+    r"(?:api[_-]?key|secret|token|password|passwd|passphrase|pwd)\w{0,64}"
+    rf"\s*(?:{_EQUALS}|:)"
+    # Short names prove less, so only the NAME=value form counts.
+    rf"|(?:(?<=_)(?:key|auth)|(?<!by)(?<!com)pass)\s{{0,4}}{_EQUALS}"
+    rf")\s*{_NOT_KEPT}{_SHELL_WORD}"
     r")"
 )
+# Keys whose value is masked in place, so the text around it stays readable:
+# a quoted key, a YAML flow-mapping key and a command-line flag. The first two
+# are matched for any name; is_sensitive_env_name() decides.
+_QUOTED_KEY_RE = re.compile(
+    r"\\?(?P<q>[\"'])(?P<name>[\w.\-]{1,128})\\?(?P=q)\]?\s{0,16}(?:=+>?|:)\s{0,16}"
+)
+_FLOW_KEY_RE = re.compile(r"[{,]\s{0,16}(?P<name>[A-Za-z_][\w.\-]{0,127})\s{0,16}:\s{1,16}")
+_SECRET_FLAG = (
+    r"--(?!no-)[\w\-]{0,40}?(?:password|passwd|passphrase|(?<!by)(?<!com)pass"
+    r"|masterauth|token|secret|(?:api|access|secret)[_\-]?key)"
+)
+_FLAG_RE = re.compile(
+    rf"(?i)(?:^|(?<=[\s\"'\[,(])){_SECRET_FLAG}"
+    r"(?:=+>?|(?:[ \t]{1,16}|\\?[\"']\s{0,16},?\s{0,16}(?=\\?[\"']))(?!\\?[\"']?--))"
+)
+_WORD_VALUE_RE = re.compile(_SHELL_WORD, re.IGNORECASE)
+_KEPT_ITEM = rf"{_SCHEME}?{_KEPT}(?=[\s,}}\]]|$)"  # the braces of ${{X}} are its own
+_QUOTED_KEY_VALUE_RE = re.compile(
+    rf"{_QUOTED}|{_KEPT_ITEM}|\[[^\[\]]*\]|{_SCHEME}?[^\s,}}\]\[{{\"'][^\s,}}\]]*", re.IGNORECASE
+)
+_FLOW_VALUE_RE = re.compile(
+    rf"{_QUOTED}|{_KEPT_ITEM}|\[[^\[\]]*\]|[^\s,}}\]\[{{\"'][^,}}\]\n]*", re.IGNORECASE
+)
+_KEPT_RE = re.compile(rf"(?i:{_SCHEME})?{_KEPT}")
+_OPEN_QUOTE_RE = re.compile(r"\\?[\"']")
+_EMPTY_VALUES = frozenset({"", "null", "true", "false", "~", "[]"})
 # Credentials embedded in connection strings: scheme://user:pass@host/... —
 # the user part may be empty (redis://:pass@host) and the password may itself
 # contain '@' (postgres://u:p@ss@host), so consume greedily to the LAST '@'
-# within the token.
-_URL_CREDS_RE = re.compile(r"://[^/\s:@]*:[^/\s]+@")
+# within the token. Userinfo without a password is a token when it is long or
+# has a known prefix (`https://ghp_…@github.com`), else a login (`ssh://git@`)
+# or a reference (`https://${GITHUB_DEPLOY_TOKEN}@github.com`).
+_URL_CREDS_RE = re.compile(
+    r"://(?:[^/\s:@]*:[^/\s]+"
+    r"|(?:gh[a-z]_|github_pat_|gl[a-z]{1,8}-)[^/\s:@]+"
+    rf"|(?!{_KEPT}@)[^/\s:@]{{20,}})@"
+)
+# `user:$apr1$…` / `user:$$2y$$…` (basic-auth users in a Traefik label).
+_HTPASSWD_RE = re.compile(
+    r"(?<=:)(?:\${1,2}(?:apr1|2[abxy]|[156])\${1,2}[\w./$]{16,}|\{SHA\}[\w+/=]{16,})"
+)
 
 # Bound the redaction input so a huge exception/command string can't burn CPU
 # on the event loop (and so error envelopes stay reasonably sized). Truncating
 # BEFORE redaction is safe: if the cut splits a KEY=value pair, the value tail
 # is discarded entirely and the surviving portion still matches on the key.
 _MAX_REDACT_CHARS = 10_000
-
-
-REDACTED = "[REDACTED]"
 
 
 def redact_secrets(text: str) -> str:
@@ -71,7 +142,51 @@ def redact_secrets(text: str) -> str:
 def _redact_shapes(value: str) -> str:
     """The generic pass: URL credentials, ``--password`` flags, ``k=v`` pairs."""
     value = _URL_CREDS_RE.sub(f"://{REDACTED}@", value)
+    value = _HTPASSWD_RE.sub(REDACTED, value)
+    value = _mask_flags(value)
+    value = _mask_after(_QUOTED_KEY_RE, _QUOTED_KEY_VALUE_RE, value)
     return _SECRET_RE.sub(REDACTED, value)
+
+
+def _mask_after(key_re: re.Pattern[str], value_re: re.Pattern[str], text: str) -> str:
+    """Mask the value that follows each key, keeping the key and the quotes."""
+    out: list[str] = []
+    pos = 0
+    while (key := key_re.search(text, pos)) is not None:
+        out.append(text[pos : key.end()])
+        pos = key.end()
+        name = key.groupdict().get("name")
+        if name is not None and not is_sensitive_env_name(name):
+            continue
+        value = value_re.match(text, pos)
+        if value is not None:
+            out.append(_mask_value(name or "", value.group()))
+            pos = value.end()
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _mask_flags(text: str) -> str:
+    # Most text has no flag at all, and the substring test is far cheaper.
+    return _mask_after(_FLAG_RE, _WORD_VALUE_RE, text) if "--" in text else text
+
+
+def _mask_value(name: str, raw: str) -> str:
+    opening = _OPEN_QUOTE_RE.match(raw)
+    quote = opening.group() if opening else ""
+    closed = bool(quote) and len(raw) >= 2 * len(quote) and raw.endswith(quote)
+    inner = raw[len(quote) : -len(quote)] if closed else raw[len(quote) :]
+    if (
+        inner in _EMPTY_VALUES
+        or _KEPT_RE.fullmatch(inner)
+        or _points_at_secret(name, inner)
+        or (not quote and _YAML_ANCHOR_RE.match(inner))
+        or (name in _COMPOSE_REFERENCE_KEYS and _REFERENCE_VALUE_RE.match(raw))
+    ):
+        return raw
+    if not closed and quote and quote in inner:
+        return REDACTED  # the word goes on after its closing quote
+    return f"{quote}{REDACTED}{quote if closed else ''}"
 
 
 # --- Environment-variable redaction (stack Env, service Env, compose text) ------
@@ -84,6 +199,7 @@ def _redact_shapes(value: str) -> str:
 _SENSITIVE_NAME_SUBSTRINGS = (
     "password",
     "passwd",
+    "passphrase",
     "secret",
     "token",
     "apikey",
@@ -100,6 +216,8 @@ _SENSITIVE_NAME_SEGMENTS = frozenset({
     "pwd", "pass", "key", "auth", "dsn", "cert", "hash", "jwt", "otp", "totp",
 })
 _NAME_SPLIT_RE = re.compile(r"[_\-.]")
+# "ADMINPASS" is a credential; these end in "pass" and are not.
+_NOT_A_PASS = ("bypass", "compass")
 # A bare variable reference (`${DB_PASSWORD}` / `$DB_PASSWORD`) is not a
 # secret — it is the pointer the model needs to keep when editing compose.
 # Forms with a default (`${X:-hunter2}`) are still masked.
@@ -169,7 +287,12 @@ def is_sensitive_env_name(name: str) -> bool:
     lowered = name.lower()
     if any(sub in lowered for sub in _SENSITIVE_NAME_SUBSTRINGS):
         return True
-    return any(seg in _SENSITIVE_NAME_SEGMENTS for seg in _NAME_SPLIT_RE.split(lowered))
+    segments = _NAME_SPLIT_RE.split(lowered)
+    return segments[-1] == "authorization" or any(
+        seg in _SENSITIVE_NAME_SEGMENTS
+        or (seg.endswith("pass") and not seg.endswith(_NOT_A_PASS))
+        for seg in segments
+    )
 
 
 def _is_reference(value: str) -> bool:
@@ -241,20 +364,77 @@ def _indent(line: str) -> int:
     return len(line) - len(line.lstrip(" "))
 
 
+# A quoted scalar opened at the start of a value, after an optional anchor/tag.
+_OPEN_SCALAR_RE = re.compile(r"(?:[&!][^\s\"']{0,128}\s{1,16}){0,2}(?P<quote>[\"'])")
+# The inside of a quoted scalar on one line; it stops at the closing quote.
+_SCALAR_BODY_RE = {
+    '"': re.compile(r'[^"\\]*(?:\\.?[^"\\]*)*'),
+    "'": re.compile(r"[^']*(?:''[^']*)*"),
+}
+# `- --requirepass`: in a block list the value is the next item.
+_FLAG_ITEM_RE = re.compile(rf"(?i)^\s{{0,64}}-\s{{1,16}}([\"']?){_SECRET_FLAG}\1\s*$")
+# What may follow a quoted item. Anything else means the quote was not its end.
+_AFTER_ITEM_RE = re.compile(r"[\"']\s*(?:(?<=\s)#.*)?")
+_LIST_ITEM_RE = re.compile(r"^(?P<prefix>\s{0,64}-\s{1,16})(?P<value>[^\s#].*)$")
+
+
+def _closing_quote(line: str, start: int, quote: str) -> int | None:
+    end = _SCALAR_BODY_RE[quote].match(line, start).end()  # type: ignore[union-attr]
+    return end if end < len(line) else None
+
+
+def _mask_open_scalar(lines: list[str], idx: int, quote: str) -> int:
+    """Mask the rest of a quoted scalar left open on line ``idx``.
+
+    Returns the index of its last line. A scalar that never closes (a file cut
+    short) is taken to run as long as the lines are indented deeper.
+    """
+    last, end = idx, 0
+    for j in range(idx + 1, len(lines)):
+        close = _closing_quote(lines[j], 0, quote)
+        if close is not None:
+            last, end = j, close
+            break
+    else:
+        for j in range(idx + 1, len(lines)):
+            if lines[j].strip() and _indent(lines[j]) <= _indent(lines[idx]):
+                break
+            last, end = j, len(lines[j])
+    for j in range(idx + 1, last + 1):
+        rest = lines[j][end:] if j == last else ""
+        if rest and not _AFTER_ITEM_RE.fullmatch(rest):
+            rest = ""  # that quote was not the end of the scalar
+        if lines[j].strip():
+            lines[j] = " " * _indent(lines[j]) + REDACTED + _redact_shapes(rest)
+    return last
+
+
 def redact_compose_text(text: str) -> str:
     """Mask credential values in a compose/env file, line by line.
 
-    Handles ``KEY=value`` / ``KEY: value`` / ``- KEY=value`` lines (name-based),
-    YAML block scalars under a sensitive key (the indented continuation lines
-    are masked too), and — on every line — URL credentials, ``--password``
-    flags and ``k=v`` secret shapes via the same patterns as
-    :func:`redact_secrets`. Document structure survives intact. Output
-    containing ``[REDACTED]`` must never be sent back to Portainer —
-    ``stacks.py`` refuses it.
+    Handles ``KEY=value`` / ``KEY: value`` / ``- KEY=value`` lines and YAML
+    flow mappings (name-based), block scalars and multi-line quoted scalars
+    under a sensitive key (the continuation lines are masked too), and — on
+    every line — URL credentials, ``--password`` flags and ``k=v`` secret
+    shapes via the same patterns as :func:`redact_secrets`. Document structure
+    survives intact. Output containing ``[REDACTED]`` must never be sent back
+    to Portainer — ``stacks.py`` refuses it.
     """
+    if "\r\n" in text:
+        # "\r" is part of the line break, never of a value or its indentation.
+        *ended, _ = text.split("\n")
+        breaks = ["\r\n" if line.endswith("\r") else "\n" for line in ended] + [""]
+        masked_lines = redact_compose_text(text.replace("\r\n", "\n")).split("\n")
+        return "".join(
+            line + end for line, end in zip(masked_lines, breaks, strict=True)
+        )
     lines = text.split("\n")
     block_indent: int | None = None  # masking a block scalar deeper than this
+    scalar_end = -1  # last line of a quoted scalar that is masked already
+    flag_pending = False  # the previous list item was a flag that takes a secret
     for idx, line in enumerate(lines):
+        if idx <= scalar_end:
+            continue
         if block_indent is not None:
             if line.strip() and _indent(line) > block_indent:
                 lines[idx] = " " * _indent(line) + REDACTED
@@ -266,17 +446,35 @@ def redact_compose_text(text: str) -> str:
         # Generic shapes first (URL creds, --password, k=v): these may sit in
         # `command:` / `entrypoint:` lines or bare list items.
         line = _URL_CREDS_RE.sub(f"://{REDACTED}@", line)
+        if flag_pending and line.strip() and line.lstrip()[0] != "#":
+            flag_pending = False
+            item = _LIST_ITEM_RE.match(line)
+            if item is not None and not item["value"].strip("\"'").startswith("--"):
+                lines[idx] = item["prefix"] + _mask_value("", item["value"].rstrip())
+                continue
+        flag_pending = flag_pending or _FLAG_ITEM_RE.match(line) is not None
         m = _ENV_LINE_RE.match(line)
         if m is None:
             # _SECRET_RE needs a `=`/`:` after the keyword; skipping lines
             # without one keeps a 500 K file of keyword runs linear.
             if "=" in line or ":" in line:
-                line = _SECRET_RE.sub(REDACTED, line)
+                line = _redact_shapes(_mask_after(_FLOW_KEY_RE, _FLOW_VALUE_RE, line))
+            else:
+                line = _mask_flags(line)
             lines[idx] = line
             continue
         prefix, name, sep, value = m.group("prefix", "name", "sep", "value")
-        colon_form = sep.strip().startswith(":")
+        colon_form = sep.lstrip("\"' \t").startswith(":")  # the key may be quoted
         mapping_form = "-" not in prefix and colon_form
+        # `- "KEY=value"`: the quote in the prefix wraps the whole item, unlike
+        # the one around the key in `"KEY": value`.
+        item_quote = prefix[-1:] if prefix[-1:] in ("'", '"') and sep[0] not in "\"'" else ""
+        bare = value.strip()
+        is_comment = colon_form and not item_quote and re.match(r"\s#", sep[-1] + bare) is not None
+        if not bare or is_comment:
+            # A key whose value is on the next lines (a service named `auth`).
+            lines[idx] = f"{prefix}{name}{sep}{_redact_shapes(value)}"
+            continue
         if mapping_form and _YAML_ANCHOR_RE.match(value.strip()):
             # `key: &anchor` / `key: *alias` — YAML structure, not a value.
             # In `KEY=*Sup3r` or `- KEY=&x`, `*`/`&` are just characters.
@@ -295,14 +493,30 @@ def redact_compose_text(text: str) -> str:
             block_indent = _indent(line)
             lines[idx] = line
             continue
+        if not is_sensitive_env_name(name):
+            value = _mask_after(_FLOW_KEY_RE, _FLOW_VALUE_RE, value)
+        end = _closing_quote(value, 0, item_quote) if item_quote else None
+        if end is not None and _AFTER_ITEM_RE.fullmatch(value, end):
+            # The item's closing quote, and a comment after it, are not the value.
+            masked = redact_env_value(name, value[:end])
+            lines[idx] = f"{prefix}{name}{sep}{masked}{_redact_shapes(value[end:])}"
+            continue
         masked = redact_env_value(name, value)
-        if masked != value:
-            # `- "KEY=value"`: the opening quote sits in the prefix, so keep
-            # the closing one out of the masked value to leave the line
-            # well-formed.
-            if masked == REDACTED and prefix and prefix[-1] in "\"'" and value.endswith(prefix[-1]):
-                masked += prefix[-1]
-            line = f"{prefix}{name}{sep}{masked}"
+        if masked == REDACTED:
+            opening = _OPEN_SCALAR_RE.match(value)
+            quote = item_quote or (opening["quote"] if opening else "")
+            start = 0 if item_quote else opening.end() if opening else 0
+            if quote and _closing_quote(value, start, quote) is None:
+                masked = value[:start] + REDACTED
+                if colon_form or item_quote:
+                    scalar_end = _mask_open_scalar(lines, idx, quote)
+                else:
+                    # In `KEY="abc` the quote is a plain character: only
+                    # deeper-indented lines continue the value.
+                    block_indent = _indent(line)
+            elif item_quote and value.endswith(item_quote):
+                masked += item_quote
+        line = f"{prefix}{name}{sep}{masked}"
         lines[idx] = line
     return "\n".join(lines)
 
@@ -315,7 +529,7 @@ _FILTER_RE = re.compile(r"^[a-zA-Z0-9_.\-]{1,255}$")
 
 def validate_filter(value: str, name: str) -> None:
     """Validate a server-side list-filter value, naming the actual parameter."""
-    if not _FILTER_RE.match(value):
+    if not _FILTER_RE.fullmatch(value):
         raise ValueError(
             f"Invalid {name}: {value!r}. "
             "Must be 1-255 chars of letters, digits, _ . - only"
@@ -354,6 +568,76 @@ def error_response(error: str, details: str | None = None) -> str:
     return json.dumps(resp, indent=2, ensure_ascii=False)
 
 
+def http_error_detail(exc: httpx.HTTPStatusError) -> str:
+    """The reason in Portainer's error body, redacted.
+
+    Portainer answers ``{"message": what failed, "details": why}``; both are
+    kept unless they say the same (it capitalises ``details``).
+    """
+    try:
+        body = exc.response.json()
+    except Exception:
+        return redact_secrets(exc.response.text)[:500]
+    if isinstance(body, dict):
+        message, details = body.get("message"), body.get("details")
+        if isinstance(message, str) and isinstance(details, str) and message and details:
+            if message.casefold() == details.casefold():
+                return redact_secrets(message)
+            return redact_secrets(f"{message}: {details}")
+        candidate = message or details
+        if isinstance(candidate, str):
+            return redact_secrets(candidate)
+        # message/details was a nested object — serialise it so we never put
+        # a non-string into the response.
+        body = body if candidate is None else candidate
+    return redact_secrets(json.dumps(body, ensure_ascii=False))[:500]
+
+
+# Raised before anything reached Portainer.
+_NOT_SENT = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+    httpx.ProxyError,
+    httpx.UnsupportedProtocol,
+)
+_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+LOGIN_PATH = "/api/auth"
+# A proxy between us and Portainer (or Docker) stopped waiting for the answer.
+_GATEWAY_GAVE_UP = (502, 504)
+_MAYBE_APPLIED = (
+    "The request was sent, so the operation may still be running "
+    "or already be applied: check the current state before retrying."
+)
+
+
+def transport_error_detail(exc: httpx.TransportError) -> str:
+    """What a failed HTTP exchange means for the caller, redacted.
+
+    A mutation that was sent but not answered may have been applied; reported
+    as "cannot reach" it would invite a second deploy or exec.
+    """
+    # httpx leaves the text empty for a timeout, so the class is always named.
+    kind, reason = type(exc).__name__, redact_secrets(str(exc))
+    what = f"{kind}: {reason}" if reason else kind
+    try:
+        method, path = exc.request.method, exc.request.url.path
+    except RuntimeError:  # no request attached
+        method, path = "", ""
+    call = f"{method} {path}"
+    if isinstance(exc, _NOT_SENT):
+        sent = f" ({call} was not sent)" if method else ""
+        return f"Cannot reach Portainer server: {what}{sent}"
+    detail = f"No complete answer from Portainer: {what}"
+    if not method:
+        return detail
+    if path == LOGIN_PATH:
+        return f"{detail} ({call}, the login: the operation was not carried out)"
+    if method in _READ_METHODS:
+        return f"{detail} ({call})"
+    return f"{detail} ({call}). {_MAYBE_APPLIED}"
+
+
 def tool_error_handler(func: Callable[P, Awaitable[str]]) -> Callable[P, Awaitable[str]]:
     @functools.wraps(func)
     async def wrapper(*args: P.args, **kwargs: P.kwargs) -> str:
@@ -364,39 +648,21 @@ def tool_error_handler(func: Callable[P, Awaitable[str]]) -> Callable[P, Awaitab
             # case a secret-laden argument failed validation.
             return error_response("Validation error", redact_secrets(str(exc)))
         except httpx.HTTPStatusError as exc:
-            status = exc.response.status_code
-            detail: str
-            try:
-                body = exc.response.json()
-            except Exception:
-                detail = exc.response.text[:500]
-            else:
-                if isinstance(body, dict):
-                    candidate = body.get("message") or body.get("details")
-                    if candidate is None:
-                        detail = json.dumps(body, ensure_ascii=False)[:500]
-                    elif isinstance(candidate, str):
-                        detail = candidate
-                    else:
-                        # message/details was a nested object — serialise it
-                        # so we never put a non-string into the response.
-                        detail = json.dumps(candidate, ensure_ascii=False)[:500]
-                else:
-                    # API returned a list / string / number — surface it as-is.
-                    detail = json.dumps(body, ensure_ascii=False)[:500]
-            return error_response(
-                f"Portainer API error ({status})", redact_secrets(detail)
-            )
+            detail = http_error_detail(exc)
+            if (
+                exc.response.status_code in _GATEWAY_GAVE_UP
+                and exc.request.method not in _READ_METHODS
+                and exc.request.url.path != LOGIN_PATH
+            ):
+                detail = f"{detail} {_MAYBE_APPLIED}".lstrip()
+            return error_response(f"Portainer API error ({exc.response.status_code})", detail)
         except PortainerResponseError as exc:
             return error_response("Unexpected response from Portainer", redact_secrets(str(exc)))
         except httpx.TransportError as exc:
             # Covers connect/read/write/protocol/proxy errors and timeouts —
             # any of them means "couldn't complete the HTTP exchange", which
             # should surface as a connection problem, not an internal error.
-            return error_response(
-                "Connection error",
-                f"Cannot reach Portainer server: {redact_secrets(str(exc))}",
-            )
+            return error_response("Connection error", transport_error_detail(exc))
         except Exception as exc:
             logger.exception("Unexpected error in %s", func.__name__)
             return error_response("Internal error", redact_secrets(str(exc)))

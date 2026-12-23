@@ -22,12 +22,12 @@ from test_log_windows import (
     _MockPortainer,
     _shell_file,
     _Stream,
+    create_server,
 )
 from test_log_windows import (
     http as _http_fixture,
 )
 
-from portainer_mcp.server import create_server
 from portainer_mcp.tools import laravel, logs
 
 http = _http_fixture
@@ -564,3 +564,121 @@ async def test_call_deadline_stops_both_sources_and_keeps_what_was_read(
     assert [(g["file_line"], g["count_by_source"]) for g in body["groups"]] == [
         ("/app/Db.php:7", {"stderr": 1, "file": 0})
     ]
+
+
+_GUZZLE_RECORD = (
+    "[2026-09-07 10:00:00] production.ERROR: Client error: 404 Not Found response:",
+    '{"message":"Not Found"}',
+    r' {"exception":"[object] (GuzzleHttp\\ClientException(code: 404): Client error: response:',
+    '{"message":"Not Found"}',
+    ' at /app/Http.php:113)"}',
+)
+
+
+@pytest.mark.parametrize("source", ["stderr", "file"])
+async def test_json_body_quoted_in_a_message_stays_in_its_record(
+    http: _MockPortainer, laravel_log: Path, source: str
+) -> None:
+    _containers(http, "app")
+    if source == "stderr":
+        monolog = json.dumps(
+            {
+                "message": "next",
+                "level": 400,
+                "context": {"exception": {"class": "DbError", "file": "/app/Db.php:7"}},
+            }
+        )
+        # The body has no level: it belongs to the open record. The Monolog
+        # JSON record after it is a record of its own.
+        lines = (*_GUZZLE_RECORD, monolog)
+        http.stream("/containers/app/logs", *(_frame(_line(line), 2) for line in lines))
+    else:
+        text = "\n".join(_GUZZLE_RECORD).replace("10:00:00", "10:00:01") + "\n"
+        _write_log(laravel_log, text + _laravel_exception(_STAMP))
+    _shell_file(http, "app", "UTC0")
+
+    body = await _laravel_window()
+
+    counts = {"stderr": 0, "file": 0, source: 1}
+    assert {g["file_line"]: g["count_by_source"] for g in body["groups"]} == {
+        "/app/Http.php:113": counts,
+        "/app/Db.php:7": counts,
+    }
+    assert body["groups"][1]["exception_class"] == r"GuzzleHttp\ClientException"
+    assert body["ungrouped_errors"] == 0
+
+
+async def test_json_records_of_an_unknown_format_still_count_on_stderr(
+    http: _MockPortainer,
+) -> None:
+    _containers(http, "app")
+    line = json.dumps({"severity": "ERROR", "message": "gateway down"})
+    http.stream("/containers/app/logs", *[_frame(_line(line), 2)] * 2)
+    _scripted_file(http, "app", exit_code=3)
+
+    assert (await _laravel_window())["ungrouped_errors"] == 2
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"level": "error", "logger": "http", "msg": "worker died"},
+        {"severity": "ERROR", "message": "gateway down"},
+    ],
+)
+async def test_json_log_lines_do_not_vanish_into_an_open_text_record(
+    http: _MockPortainer, record: dict[str, str]
+) -> None:
+    _containers(http, "app")
+    header = _line(f"[{_STAMP}] production.WARNING: slow")
+    http.stream("/containers/app/logs", _frame(header + _line(json.dumps(record)) * 2, 2))
+    _scripted_file(http, "app", exit_code=3)
+
+    assert (await _laravel_window())["ungrouped_errors"] == 2
+
+
+def _plain_error_files(http: _MockPortainer, inodes: dict[str, int], repeat: int = 1) -> None:
+    _containers(http, *inodes)
+    content = f"[{_STAMP}] production.ERROR: gateway down\n".encode() * repeat
+    for cid, inode in inodes.items():
+        info = f"PORTAINER_LARAVEL {len(content)} {_ENTRY_EPOCH} {inode} +0000 77:{len(content)}\n"
+        _scripted_file(http, cid, _frame(info.encode() + content))
+
+
+@pytest.mark.parametrize(
+    ("inodes", "repeat", "count"),
+    [
+        pytest.param((42, 42, 42), 1, 1, id="shared-file"),
+        pytest.param((42, 43, 44), 1, 3, id="separate-files"),
+        pytest.param((42, 42, 42), 2, 2, id="repeated-in-one-second"),
+    ],
+)
+async def test_ungrouped_entries_of_a_shared_file_count_once(
+    http: _MockPortainer, inodes: tuple[int, ...], repeat: int, count: int
+) -> None:
+    _plain_error_files(http, dict(zip(("a", "b", "c"), inodes, strict=True)), repeat)
+
+    body = await _laravel_window()
+
+    assert body["ungrouped_errors"] == count
+    assert body["untracked_group_entries"] == 0
+
+
+async def test_ungrouped_entries_past_the_key_limit_are_counted_not_lost(
+    http: _MockPortainer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(laravel, "_MAX_FILE_RECORD_KEYS", 1)
+    _containers(http, "app")
+    content = (
+        f"[{_STAMP}] production.ERROR: one\n[{_STAMP}] production.ERROR: two\n"
+        + _laravel_exception(_STAMP)
+    ).encode()
+    info = f"PORTAINER_LARAVEL {len(content)} {_ENTRY_EPOCH} 42 +0000 77:{len(content)}\n"
+    _scripted_file(http, "app", _frame(info.encode() + content))
+
+    body = await _laravel_window()
+
+    # Plain lines must not use up the room for exceptions either.
+    assert body["ungrouped_errors"] == 2
+    assert [group["count"] for group in body["groups"]] == [1]
+    assert body["untracked_group_entries"] == 0

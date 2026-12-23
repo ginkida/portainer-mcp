@@ -31,6 +31,21 @@ def laravel_tools_enabled() -> bool:
     return _env_flag("PORTAINER_ENABLE_LARAVEL_TOOLS", "false")
 
 
+def read_only_mode() -> bool:
+    """Whether only the tools that change nothing are registered.
+
+    Unlike the other flags this one refuses a value it does not recognise: a
+    typo in a safety switch must not quietly hand the agent write access.
+    Read without ``Config`` for the same reason as ``laravel_tools_enabled``.
+    """
+    raw = os.environ.get("PORTAINER_READ_ONLY", "").strip().lower()
+    if raw in _TRUTHY:
+        return True
+    if raw in ("", "false", "0", "no"):
+        return False
+    raise ValueError(f"PORTAINER_READ_ONLY must be true or false, got {raw!r}")
+
+
 def _positive_float(name: str, default: str) -> float:
     raw = os.environ.get(name, default)
     try:
@@ -130,6 +145,14 @@ class Config:
         leaks credentials in cleartext — we warn rather than block (mirroring the
         verify_ssl warning) so existing dev setups keep working.
         """
+        if "@" in self.url:
+            # First, because the messages below echo the URL. httpx would turn
+            # user:pass@ into Basic auth in place of the JWT, log it with every
+            # request, and portainer_status would return it.
+            raise ValueError(
+                "PORTAINER_URL must not contain credentials (user:password@host). "
+                "Use PORTAINER_API_KEY or PORTAINER_USERNAME / PORTAINER_PASSWORD."
+            )
         parsed = urlparse(self.url)
         if not parsed.scheme or not parsed.netloc:
             raise ValueError(

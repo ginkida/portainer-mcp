@@ -6,8 +6,9 @@ import json
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import aclosing
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import quote
 
 import httpx
@@ -27,9 +28,11 @@ from ..errors import (
 from .containers import (
     _STACK_NAME_RE,
     _container_labels,
+    _is_not_swarm_manager,
     _log_params,
-    _parse_docker_stream,
+    _read_tail_logs,
 )
+from .hints import DESTROY, READ
 from .images import (
     ANONYMOUS_REGISTRY,
     CRED_AMBIGUOUS,
@@ -43,9 +46,11 @@ from .logs import (
     _clamp_bytes,
     _clamp_matches,
     _docker_window_lines,
+    _iso_ns,
     _LogCoverage,
     _LogWindow,
 )
+from .stacks import _STACK_STATUS, _deployment_error
 
 logger = logging.getLogger(__name__)
 
@@ -67,14 +72,23 @@ _DEFAULT_TASKS = 50
 _RECENT_TASK_ERRORS = 5
 # Task states that mean "this task instance is dead and Swarm knows why".
 _TASK_FAILURE_STATES = frozenset({"failed", "rejected", "orphaned"})
+# Task states before the container runs (or is refused).
+_TASK_STARTING_STATES = frozenset(
+    {"new", "pending", "assigned", "accepted", "preparing", "ready", "starting"}
+)
+# Desired states of a task Swarm still wants: "ready" is a replacement that
+# waits out the restart delay.
+_TASK_LIVE_STATES = frozenset({"ready", "running"})
+# A replaced failure this old is history, not a symptom.
+_RECENT_FAILURE_SECONDS = 600
 # Service IDs per /tasks request: 40 x 25-char ids keep the query string
 # around 1 KB, well under the 8 KB request-line limit of common proxies.
 _TASK_FILTER_CHUNK = 40
-# Docker's 503 body when the endpoint is not a Swarm manager (standalone
-# host, or a worker). A 503 with any other body (e.g. "does not have a
-# leader") is a real outage and must propagate.
-_NOT_SWARM_MARKER = "not a swarm manager"
 _TIMESTAMP_RE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?")
+# `node.labels.disk == ssd`
+_CONSTRAINT_RE = re.compile(r"\s*([\w.\-]+)\s*(==|!=)\s*(.*?)\s*")
+_UPTIME_RE = re.compile(r"Up (?:(\d+) seconds?|Less than a second)\b")
+_HEALTH_RE = re.compile(r"\((?:health: )?(healthy|unhealthy|starting)\)")
 # UpdateStatus.State values that mean "the rollout stopped and needs a human".
 _UPDATE_STUCK_STATES = frozenset({"paused", "rollback_paused"})
 _UPDATE_IN_PROGRESS_STATES = frozenset({"updating", "rollback_started"})
@@ -85,10 +99,25 @@ _UPDATE_IN_PROGRESS_STATES = frozenset({"updating", "rollback_started"})
 _WAIT_POLL_SECONDS = 3.0
 _MIN_WAIT_SECONDS = 5
 _DEFAULT_WAIT_SECONDS = 120
+# A sample proves a rollout only if nothing changed for this long: right after
+# an update is accepted the old tasks still run and no update is reported yet,
+# and a crashing task is "running" too between two restarts. The longer bound
+# applies once a replica of the current version has failed recently.
+_SETTLE_SECONDS = 5
+_SETTLE_AFTER_FAILURE_SECONDS = 30
+# Timestamps older than this are trusted despite clocks that disagree.
+_CLOCK_MARGIN_SECONDS = 60
+# Attempts to read Portainer's deployment status before a wait goes on without.
+_DEPLOYMENT_READS = 2
+
+
+def _now() -> float:
+    """This host's clock, compared with Docker's timestamps."""
+    return time.time()
 
 
 def _validate_service_id(service_id: str) -> None:
-    if not _SERVICE_ID_RE.match(service_id):
+    if not _SERVICE_ID_RE.fullmatch(service_id):
         raise ValueError(
             f"Invalid service_id: {service_id!r}. Must be alphanumeric with _ . - only"
         )
@@ -163,6 +192,14 @@ def _ts_key(task: dict[str, Any]) -> tuple[str, str]:
     return (m.group(1), (m.group(2) or "").ljust(9, "0"))
 
 
+def _age(timestamp: Any) -> float | None:
+    """Seconds since a Docker timestamp; negative when Docker's clock is ahead."""
+    try:
+        return _now() - _iso_ns(timestamp) / 1_000_000_000
+    except (TypeError, ValueError):
+        return None
+
+
 def _sort_tasks(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """`docker service ps` order: by slot, newest task first within a slot.
 
@@ -189,21 +226,162 @@ def _latest_task(tasks: list[dict[str, Any]]) -> dict[str, Any] | None:
     return max(tasks, key=_ts_key) if tasks else None
 
 
+def _without_empty(value: Any) -> Any:
+    """``value`` minus empty fields, which Docker prints or omits at will."""
+    if isinstance(value, dict):
+        return {k: v for k, raw in value.items() if (v := _without_empty(raw))}
+    if isinstance(value, list):
+        return [_without_empty(v) for v in value]
+    return value
+
+
+def _runs_current_spec(svc: dict[str, Any], task: dict[str, Any]) -> bool:
+    """Whether the task was created from the service's present task template.
+
+    Same comparison Swarm uses to pick the tasks an update must replace.
+    Placement is left out: a change there keeps the tasks that still satisfy
+    it. So is Runtime, which Docker prints for the service only, and so are
+    networks the task does not list: Docker 29 copies the deprecated
+    Spec.Networks into the service's template, not into its tasks. Without
+    both specs there is nothing to object to.
+    """
+    wanted, actual = (svc.get("Spec") or {}).get("TaskTemplate"), task.get("Spec")
+    if not wanted or not actual:
+        return True
+    ignored = {"Placement": None, "Runtime": None}
+    if not actual.get("Networks"):
+        ignored["Networks"] = None
+    return bool(_without_empty({**wanted, **ignored}) == _without_empty({**actual, **ignored}))
+
+
+def _current_run(svc: dict[str, Any], tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A job's tasks of its present iteration; every task of anything else.
+
+    Completed tasks of earlier runs stay in the listing. Go omits a zero Index.
+    """
+    if not isinstance(svc.get("JobStatus"), dict):
+        return tasks
+
+    def iteration(holder: dict[str, Any]) -> Any:
+        return (holder.get("JobIteration") or {}).get("Index", 0)
+
+    current = iteration(svc["JobStatus"])
+    return [t for t in tasks if iteration(t) == current]
+
+
+def _may_run_on(node: dict[str, Any], constraints: list[str]) -> bool:
+    """Whether a node satisfies the placement constraints, as far as we can tell.
+
+    Swarm's rules: names of labels and values ignore case, a missing label is
+    an empty string. A constraint of another kind (node.ip, the platform's
+    architecture) is taken as satisfied.
+    """
+    spec, description = node.get("Spec") or {}, node.get("Description") or {}
+    facts = {
+        "node.id": node.get("ID"),
+        "node.hostname": description.get("Hostname"),
+        "node.role": spec.get("Role"),
+        "node.platform.os": (description.get("Platform") or {}).get("OS"),
+    }
+    labels = {
+        "node.labels.": spec.get("Labels") or {},
+        "engine.labels.": (description.get("Engine") or {}).get("Labels") or {},
+    }
+    for constraint in constraints:
+        m = _CONSTRAINT_RE.fullmatch(constraint)
+        if m is None:
+            continue
+        key, operator, wanted = m[1].lower(), m[2], m[3].lower()
+        actual = facts.get(key)
+        for prefix, values in labels.items():
+            if key.startswith(prefix):
+                lowered = {str(name).lower(): value for name, value in values.items()}
+                actual = lowered.get(key[len(prefix) :], "")
+        if actual is not None and (str(actual).lower() == wanted) != (operator == "=="):
+            return False
+    return True
+
+
+def _global_replicas(
+    tasks: list[dict[str, Any]], nodes: list[dict[str, Any]], constraints: list[str]
+) -> int:
+    """How many nodes a global service should run on.
+
+    Read off its tasks, because Swarm creates them only on nodes that satisfy
+    the placement constraints. A node whose newest task failed counts even if
+    no replacement follows (restart limit), unless it is known to be drained,
+    down or excluded by the present constraints.
+    """
+    unavailable = {
+        n.get("ID")
+        for n in nodes
+        if (n.get("Status") or {}).get("State") != "ready"
+        or (n.get("Spec") or {}).get("Availability") != "active"
+        or not _may_run_on(n, constraints)
+    }
+    newest = {t.get("NodeID"): t for t in sorted(tasks, key=_ts_key)}
+    live = {t.get("NodeID") for t in tasks if t.get("DesiredState") in _TASK_LIVE_STATES}
+    failed = {node for node, t in newest.items() if _task_state(t) in ("failed", "rejected")}
+    return len(live | (failed - unavailable))
+
+
+def _slot(task: dict[str, Any]) -> Any:
+    """What a replacement task takes over: the slot, or the node if global."""
+    return task.get("Slot") or task.get("NodeID")
+
+
+def _finished_slots(svc: dict[str, Any], tasks: list[dict[str, Any]]) -> set[Any]:
+    """Slots whose container did its work and is not meant to run again.
+
+    That is a migration-like service: with restart condition ``none`` or
+    ``on-failure`` Swarm leaves a task that exited with 0 alone. A service
+    that publishes ports is a server, and its exit is an outage.
+    """
+    spec = svc.get("Spec") or {}
+    if any((part or {}).get("Ports") for part in (svc.get("Endpoint"), spec.get("EndpointSpec"))):
+        return set()
+    template = spec.get("TaskTemplate") or {}
+    if (template.get("RestartPolicy") or {}).get("Condition") not in ("none", "on-failure"):
+        return set()
+    newest = {_slot(t): t for t in sorted(tasks, key=_ts_key)}
+    return {
+        slot
+        for slot, t in newest.items()
+        if _task_state(t) == "complete" and not _is_failure(t) and _runs_current_spec(svc, t)
+    }
+
+
 def _recent_failures(
-    svc_tasks: list[dict[str, Any]], *, good_states: frozenset[str]
+    svc: dict[str, Any], tasks: list[dict[str, Any]], summary: dict[str, Any], *, healthy: bool
 ) -> list[dict[str, Any]]:
-    """Failed tasks that are newer than the service's newest *good* task.
+    """Failed tasks that still say something about the service.
 
     Swarm keeps the last few tasks per slot, so a service that recovered days
-    ago still carries its old failures; reporting those next to a healthy
-    service is noise. Failures are only interesting when nothing good has
-    happened since — or when nothing good has ever happened.
+    ago still carries its old failures. One is dropped when a newer good task
+    took over its slot, and it is either old or of a version that no longer
+    runs. A recent failure of the running version is a crash loop, however
+    fresh the good task; after an automatic rollback the failures of the
+    rejected version are the explanation.
     """
-    good = [t for t in svc_tasks if _task_state(t) in good_states and not _is_failure(t)]
-    newest_good = _ts_key(max(good, key=_ts_key)) if good else None
-    failures = [
-        t for t in svc_tasks if _is_failure(t) and (newest_good is None or _ts_key(t) > newest_good)
-    ]
+    good_states = _good_states_for(summary)
+    good: dict[Any, dict[str, Any]] = {}
+    for t in sorted(tasks, key=_ts_key):
+        if _task_state(t) in good_states and not _is_failure(t):
+            good[_slot(t)] = t
+    # A healthy service has all its slots covered: a failure elsewhere is from
+    # a slot that was scaled away.
+    fallback = _latest_task(list(good.values())) if healthy else None
+
+    def is_history(t: dict[str, Any]) -> bool:
+        successor = good.get(_slot(t), fallback)
+        if successor is None or _ts_key(t) > _ts_key(successor):
+            return False
+        if not _runs_current_spec(svc, t):
+            return not summary.get("rolled_back")
+        age = _age((t.get("Status") or {}).get("Timestamp"))
+        return age is None or age >= _RECENT_FAILURE_SECONDS
+
+    failures = [t for t in tasks if _is_failure(t) and not is_history(t)]
     failures.sort(key=_ts_key, reverse=True)
     return failures[:_RECENT_TASK_ERRORS]
 
@@ -211,14 +389,18 @@ def _recent_failures(
 def _service_summary(
     svc: dict[str, Any],
     svc_tasks: list[dict[str, Any]],
-    active_nodes: int | None,
+    nodes: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    svc_tasks = _current_run(svc, svc_tasks)
     spec = svc.get("Spec") or {}
     container_spec = (spec.get("TaskTemplate") or {}).get("ContainerSpec") or {}
     image, digest = _split_image(container_spec.get("Image"))
     mode, desired = _service_mode(spec)
     if mode == "global":
-        desired = active_nodes
+        placement = (spec.get("TaskTemplate") or {}).get("Placement") or {}
+        desired = _global_replicas(svc_tasks, nodes, placement.get("Constraints") or [])
+    elif mode == "global-job":
+        desired = len({t.get("NodeID") for t in svc_tasks})
     labels = spec.get("Labels") or {}
     ports = []
     for p in (svc.get("Endpoint") or {}).get("Ports") or []:
@@ -231,6 +413,7 @@ def _service_summary(
             }
         )
     update_status = svc.get("UpdateStatus") or {}
+    running = [t for t in svc_tasks if _is_running(t)]
     summary: dict[str, Any] = {
         "id": _short(svc.get("ID")),
         "name": spec.get("Name"),
@@ -238,7 +421,7 @@ def _service_summary(
         "image": image,
         "image_digest": digest,
         "mode": mode,
-        "replicas_running": sum(1 for t in svc_tasks if _is_running(t)),
+        "replicas_running": len(running),
         "replicas_desired": desired,
         "ports": ports,
         "update_status": update_status.get("State"),
@@ -257,6 +440,18 @@ def _service_summary(
         summary["last_run_state"] = status.get("State")
         summary["last_run_exit_code"] = (status.get("ContainerStatus") or {}).get("ExitCode")
         summary["last_run_error"] = status.get("Err")
+    elif not mode.endswith("-job"):
+        outdated = sum(1 for t in running if not _runs_current_spec(svc, t))
+        if outdated:
+            summary["replicas_outdated"] = outdated
+        if finished := _finished_slots(svc, svc_tasks):
+            summary["replicas_finished"] = len(finished)
+            if mode == "global":
+                summary["replicas_desired"] += len(finished)
+        # Swarm drops PreviousSpec when it rolls back by itself; a requested
+        # rollback ends in the same state but keeps it.
+        if update_status.get("State") == "rollback_completed" and not svc.get("PreviousSpec"):
+            summary["rolled_back"] = True
     return summary
 
 
@@ -265,8 +460,13 @@ def _service_healthy(summary: dict[str, Any]) -> bool:
 
     - cron (swarm-cronjob): the latest run did not fail — 0 running replicas
       and a "paused" update are its normal resting state;
-    - jobs: enough tasks reached ``complete`` (a finished job is not "0/1");
-    - everything else: running >= desired and no paused / rolled-back update.
+    - jobs: enough tasks of the current run reached ``complete`` (a finished
+      job is not "0/1");
+    - everything else: running >= desired and no paused update. Replicas that
+      finished for good count as running, and an update is also "paused" by
+      their early exit. A completed
+      automatic rollback is healthy too — the previous version does run — and
+      is told apart by ``rolled_back``.
     """
     if summary.get("cron"):
         state = summary.get("last_run_state")
@@ -278,19 +478,45 @@ def _service_healthy(summary: dict[str, Any]) -> bool:
             and not summary.get("last_run_error")
             and exit_code in (0, None)
         )
+    desired = summary["replicas_desired"]
+    if _all_finished(summary):
+        return True
     if summary["update_status"] in _UPDATE_STUCK_STATES:
         return False
-    desired = summary["replicas_desired"]
-    if summary["mode"] in ("replicated-job", "global-job"):
-        completed = summary.get("tasks_completed") or 0
-        return completed >= desired if desired is not None else completed >= 1
-    return desired is not None and summary["replicas_running"] >= desired
+    if desired is None or (desired == 0 and summary["mode"].startswith("global")):
+        return False  # a global service without a single task runs nowhere
+    if summary["mode"].endswith("-job"):
+        return bool(summary["tasks_completed"] >= desired)
+    return bool(summary["replicas_running"] + summary.get("replicas_finished", 0) >= desired)
+
+
+def _all_finished(summary: dict[str, Any]) -> bool:
+    return bool(0 < (summary["replicas_desired"] or 0) <= summary.get("replicas_finished", 0))
 
 
 def _good_states_for(summary: dict[str, Any]) -> frozenset[str]:
     if summary.get("cron") or summary["mode"].endswith("-job"):
         return frozenset({"complete"})
+    if "replicas_finished" in summary:
+        return frozenset({"running", "complete"})
     return frozenset({"running"})
+
+
+def _service_report(
+    svc: dict[str, Any], svc_tasks: list[dict[str, Any]], nodes: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """One service's summary plus health and recent failures (for wait/status)."""
+    report = _service_summary(svc, svc_tasks, nodes)
+    svc_tasks = _current_run(svc, svc_tasks)
+    healthy = _service_healthy(report)
+    youngest = _latest_task([t for t in svc_tasks if _is_running(t)])
+    if youngest is not None:
+        report["running_since"] = youngest["Status"].get("Timestamp")
+    hostnames = _hostnames(nodes)
+    failures = _recent_failures(svc, svc_tasks, report, healthy=healthy)
+    report["healthy"] = healthy
+    report["recent_task_errors"] = [_task_summary(t, hostnames) for t in failures]
+    return report
 
 
 def _redact_service(svc: dict[str, Any]) -> dict[str, Any]:
@@ -325,18 +551,6 @@ def _hostnames(nodes: list[dict[str, Any]]) -> dict[str, str]:
     return out
 
 
-def _active_node_count(nodes: list[dict[str, Any]]) -> int | None:
-    """Nodes a global service is expected to run on (ready + active)."""
-    if not nodes:
-        return None
-    return sum(
-        1
-        for n in nodes
-        if (n.get("Status") or {}).get("State") == "ready"
-        and (n.get("Spec") or {}).get("Availability") == "active"
-    )
-
-
 async def _tasks_for_services(
     client: PortainerClient, eid: int, service_ids: list[str]
 ) -> list[dict[str, Any]]:
@@ -360,13 +574,6 @@ def _group_by_service(tasks: list[dict[str, Any]]) -> dict[str, list[dict[str, A
     return grouped
 
 
-def _is_not_swarm_error(exc: httpx.HTTPStatusError) -> bool:
-    # Docker answers 503 "This node is not a swarm manager" on a non-Swarm
-    # (or worker-only) endpoint. Other 503s (lost raft quorum, a proxy in
-    # front of Portainer) are outages, not "use the Compose view".
-    return exc.response.status_code == 503 and _NOT_SWARM_MARKER in exc.response.text.lower()
-
-
 async def _load_service(
     client: PortainerClient, eid: int, service_id: str
 ) -> tuple[dict[str, Any], dict[str, Any], int]:
@@ -381,33 +588,53 @@ async def _load_service(
 
 
 async def _service_state(client: PortainerClient, eid: int, service_id: str) -> dict[str, Any]:
-    """One service's summary plus health and recent failures (for wait/status)."""
     svc = await client.get(f"/api/endpoints/{eid}/docker/services/{service_id}")
     if not isinstance(svc, dict):
         raise ValueError(f"Service {service_id!r} not found or returned no data")
     svc_tasks = await _tasks_for_services(client, eid, [str(svc.get("ID"))])
-    nodes = await _nodes(client, eid)
-    active_nodes = (
-        _active_node_count(nodes) if _service_mode(svc.get("Spec") or {})[0] == "global" else None
-    )
-    summary = _service_summary(svc, svc_tasks, active_nodes)
-    summary["healthy"] = _service_healthy(summary)
-    summary["recent_task_errors"] = [
-        _task_summary(t, _hostnames(nodes))
-        for t in _recent_failures(svc_tasks, good_states=_good_states_for(summary))
-    ]
-    return summary
+    return _service_report(svc, svc_tasks, await _nodes(client, eid))
+
+
+async def _deployment(client: PortainerClient, eid: int, stack_name: str) -> dict[str, Any]:
+    """What Portainer says about the stack's deployment, unless it is just active.
+
+    Since 2.41 Portainer deploys in the background, so until that ends the
+    services still show the previous state. Empty when Portainer does not
+    manage the stack; ``unknown`` when it could not be asked.
+    """
+    try:
+        stacks = await client.get("/api/stacks")
+    except (httpx.HTTPError, PortainerResponseError, ValueError) as exc:
+        logger.warning("Reading the deployment status failed: %s", redact_secrets(str(exc)))
+        return {"deployment": "unknown"}
+    if not isinstance(stacks, list):
+        return {"deployment": "unknown"}
+    for stack in stacks:
+        if stack.get("Name") == stack_name and stack.get("EndpointId") == eid:
+            status = _STACK_STATUS.get(stack.get("Status"))
+            if status == "error":
+                return {"deployment": status, "deployment_error": _deployment_error(stack)}
+            return {"deployment": status} if status in ("deploying", "inactive") else {}
+    return {}
+
+
+async def _stack_state(client: PortainerClient, eid: int, stack_name: str) -> dict[str, Any]:
+    """The stack_status body: the deployment and the services it produced."""
+    # In this order: a deployment that ends in between is seen as running once
+    # more, never as finished next to the services from before it.
+    deployment = await _deployment(client, eid, stack_name)
+    return {**await _collect_stack(client, eid, stack_name), **deployment}
 
 
 async def _collect_stack(client: PortainerClient, eid: int, stack_name: str) -> dict[str, Any]:
-    """The stack_status body: Swarm services + tasks, or the Compose fallback."""
+    """Swarm services + tasks, or the Compose fallback."""
     try:
         services = await client.get(
             f"/api/endpoints/{eid}/docker/services",
             params={"filters": json.dumps({"label": [f"{_STACK_NAMESPACE_LABEL}={stack_name}"]})},
         )
     except httpx.HTTPStatusError as exc:
-        if not _is_not_swarm_error(exc):
+        if not _is_not_swarm_manager(exc):
             raise
         return await _compose_stack_status(client, eid, stack_name)
 
@@ -420,28 +647,12 @@ async def _collect_stack(client: PortainerClient, eid: int, stack_name: str) -> 
 
     tasks = await _tasks_for_services(client, eid, [str(s.get("ID")) for s in services])
     nodes = await _nodes(client, eid)
-    hostnames = _hostnames(nodes)
-    needs_nodes = any(_service_mode(s.get("Spec") or {})[0] == "global" for s in services)
-    active_nodes = _active_node_count(nodes) if needs_nodes else None
     tasks_by_service = _group_by_service(tasks)
-
-    summaries = []
-    healthy_count = 0
-    for svc in services:
-        svc_tasks = tasks_by_service.get(str(svc.get("ID")), [])
-        summary = _service_summary(svc, svc_tasks, active_nodes)
-        is_healthy = _service_healthy(summary)
-        healthy_count += int(is_healthy)
-        summaries.append(
-            {
-                **summary,
-                "healthy": is_healthy,
-                "recent_task_errors": [
-                    _task_summary(t, hostnames)
-                    for t in _recent_failures(svc_tasks, good_states=_good_states_for(summary))
-                ],
-            }
-        )
+    summaries = [
+        _service_report(svc, tasks_by_service.get(str(svc.get("ID")), []), nodes)
+        for svc in services
+    ]
+    healthy_count = sum(1 for s in summaries if s["healthy"])
     summaries.sort(key=lambda s: str(s.get("name") or ""))
     return {
         "stack": stack_name,
@@ -453,20 +664,192 @@ async def _collect_stack(client: PortainerClient, eid: int, stack_name: str) -> 
     }
 
 
-def _stack_converged(body: dict[str, Any]) -> tuple[bool, str]:
-    """(done, reason) for stack_wait: healthy, or stuck on a paused rollout."""
-    if body.get("healthy"):
-        return True, "healthy"
-    stuck = [
-        s["name"]
-        for s in body.get("services", [])
-        if not s.get("cron") and s.get("update_status") in _UPDATE_STUCK_STATES
-    ]
-    if stuck:
-        return True, f"rollout stuck ({', '.join(stuck)}): update paused or rollback paused"
-    if not body.get("services"):
-        return True, "no services found"
-    return False, "converging"
+class _Verdict(NamedTuple):
+    done: bool  # stop polling
+    converged: bool  # what was asked for is what runs
+    reason: str
+
+
+class _RolloutWatch:
+    """Judges the successive samples of one wait call."""
+
+    def __init__(self) -> None:
+        self._started = time.monotonic()
+        self._seen: dict[tuple[Any, str], tuple[Any, float]] = {}
+        self._deployment: str | None = "unread"  # the last one Portainer told us
+        self._failed_reads = 0
+        self._uptimes: dict[Any, float] = {}  # Compose containers
+        self._restarted: set[Any] = set()
+
+    @property
+    def elapsed(self) -> float:
+        return round(time.monotonic() - self._started, 1)
+
+    def _unchanged_for(self, service: dict[str, Any], stamp: str, state: str) -> float:
+        """Seconds since ``service[stamp]``, never overstated.
+
+        The clocks of this host and of the Swarm nodes may disagree, so a
+        recent timestamp proves nothing: what counts then is how long this
+        call has been looking at the same values.
+        """
+        key, value = (service["id"], stamp), (service.get(stamp), service.get(state))
+        if key not in self._seen or self._seen[key][0] != value:
+            self._seen[key] = (value, self.elapsed)
+        observed = self.elapsed - self._seen[key][1]
+        age = _age(service.get(stamp))
+        if age is None:
+            return float("inf")
+        return age if age >= _CLOCK_MARGIN_SECONDS else observed
+
+    def _compose(self, service: dict[str, Any]) -> _Verdict:
+        """Compose view: container states only, with Docker's own uptime."""
+        restarted, youngest = False, float("inf")
+        for container in service["containers"]:
+            cid, state = container["id"], container["state"]
+            uptime = _uptime(container["status"]) if state == "running" else float("inf")
+            if state == "restarting" or uptime < self._uptimes.get(cid, 0):
+                self._restarted.add(cid)
+            if state == "running":
+                self._uptimes[cid] = uptime
+            restarted = restarted or cid in self._restarted
+            youngest = min(youngest, uptime)
+        if not service["healthy"]:
+            counts = f"{service['containers_ok']}/{service['containers_total']} containers ok"
+            return _Verdict(False, False, counts)
+        if youngest < (_SETTLE_AFTER_FAILURE_SECONDS if restarted else _SETTLE_SECONDS):
+            verb = "restarted" if restarted else "started"
+            return _Verdict(False, False, f"a container {verb} {youngest:.0f}s ago")
+        return _Verdict(True, True, "healthy")
+
+    def service(self, service: dict[str, Any]) -> _Verdict:
+        if "containers_ok" in service:
+            return self._compose(service)
+
+        since_update = self._unchanged_for(service, "updated_at", "update_status")
+        since_start = self._unchanged_for(service, "running_since", "replicas_running")
+        update = service.get("update_status")
+        if service.get("cron"):
+            return self._cron(service, min(since_update, since_start))
+        running = f"{service['replicas_running']}/{service['replicas_desired']} running"
+        if "tasks_completed" in service:
+            running = f"{service['tasks_completed']}/{service['replicas_desired']} completed"
+        if update in _UPDATE_IN_PROGRESS_STATES:
+            return _Verdict(False, False, f"update {update}, {running}")
+        if since_update < _SETTLE_SECONDS:
+            return _Verdict(False, False, f"service changed just now, {running}")
+        if update in _UPDATE_STUCK_STATES and not _all_finished(service):
+            return _Verdict(True, False, f"update {update}: {service.get('update_message')}")
+        if service.get("rolled_back"):
+            return _Verdict(
+                True,
+                False,
+                "update failed and was rolled back automatically: the previous version is running",
+            )
+        if outdated := service.get("replicas_outdated"):
+            return _Verdict(
+                False,
+                False,
+                f"{outdated} of {service['replicas_running']} running replicas have the "
+                "previous spec",
+            )
+        if not service["healthy"]:
+            return _Verdict(False, False, running)
+        failing = bool(service["recent_task_errors"])
+        if since_start < (_SETTLE_AFTER_FAILURE_SECONDS if failing else _SETTLE_SECONDS):
+            after = "restarted after a failure" if failing else "started"
+            return _Verdict(False, False, f"{running}, {after} recently, not settled yet")
+        if finished := service.get("replicas_finished"):
+            return _Verdict(
+                True,
+                True,
+                f"{finished} of {service['replicas_desired']} replicas exited with 0 and will "
+                "not be restarted: fine for a one-shot task, an outage for a long-running service",
+            )
+        return _Verdict(True, True, "healthy")
+
+    def _cron(self, service: dict[str, Any], unchanged: float) -> _Verdict:
+        """A cron service is waited for only while a run may be starting.
+
+        A failed last run stays failed until the next scheduled one, which no
+        rollout has to wait for. The scheduler itself updates the service on
+        every run, so a recent change matters only at the start of the wait.
+        """
+        state = service.get("last_run_state")
+        if state in _TASK_STARTING_STATES:
+            return _Verdict(False, False, f"run is {state}")
+        if unchanged < _SETTLE_SECONDS and (state == "running" or self.elapsed < _SETTLE_SECONDS):
+            return _Verdict(False, False, "service changed or a run started just now")
+        if service["healthy"]:
+            return _Verdict(True, True, "healthy")
+        error = service.get("last_run_error") or service.get("last_run_state")
+        return _Verdict(True, True, f"last run failed: {error}")
+
+    def stack(self, body: dict[str, Any]) -> _Verdict:
+        deployment = body.get("deployment")
+        unknown = deployment == "unknown"
+        if unknown:
+            self._failed_reads += 1
+            if self._deployment == "deploying":
+                deployment = "deploying"  # until Portainer says otherwise
+            elif self._deployment == "unread" and self._failed_reads < _DEPLOYMENT_READS:
+                return _Verdict(False, False, "Portainer's deployment status could not be read")
+        else:
+            self._deployment = deployment
+        if deployment == "deploying":
+            return _Verdict(False, False, "Portainer is still deploying the stack")
+        if deployment == "error":
+            return _Verdict(True, False, f"deployment failed: {body['deployment_error']}")
+        if not body["services"]:
+            stopped = deployment == "inactive"
+            return _Verdict(True, False, "the stack is stopped" if stopped else "no services found")
+        verdicts = [(s, self.service(s)) for s in body["services"]]
+
+        def named(chosen: list[tuple[dict[str, Any], _Verdict]]) -> str:
+            return ", ".join(f"{s['name']} ({v.reason})" for s, v in chosen)
+
+        if failed := [(s, v) for s, v in verdicts if v.done and not v.converged]:
+            return _Verdict(True, False, f"rollout failed: {named(failed)}")
+        if waiting := [(s, v) for s, v in verdicts if not v.done]:
+            return _Verdict(False, False, f"waiting for {named(waiting)}")
+        reason = "healthy"
+        if unknown and self._deployment == "unread":
+            reason += ", but Portainer's own deployment status could not be read"
+        if crons := [str(s["name"]) for s, _ in verdicts if not s["healthy"]]:
+            reason += f", except cron services whose last run failed: {', '.join(crons)}"
+        if ended := [str(s["name"]) for s, _ in verdicts if s.get("replicas_finished")]:
+            reason += (
+                f"; exited with 0 and will not be restarted: {', '.join(ended)} "
+                "(fine for a one-shot task, an outage for a long-running service)"
+            )
+        return _Verdict(True, True, reason)
+
+
+async def _wait(
+    sample: Callable[[], Awaitable[dict[str, Any]]],
+    judge: Callable[[_RolloutWatch, dict[str, Any]], _Verdict],
+    timeout: int,
+) -> str:
+    """Poll ``sample`` until ``judge`` is done or ``timeout`` seconds elapse."""
+    watch = _RolloutWatch()
+    while True:
+        state = await sample()
+        verdict = judge(watch, state)
+        elapsed = watch.elapsed
+        if not verdict.done and elapsed < timeout:
+            await asyncio.sleep(_WAIT_POLL_SECONDS)
+            continue
+        return json.dumps(
+            {
+                "converged": verdict.converged,
+                "reason": verdict.reason if verdict.done else f"timed out: {verdict.reason}",
+                "timed_out": not verdict.done,
+                "elapsed_seconds": elapsed,
+                "timeout_seconds": timeout,
+                **state,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
 
 
 def _clamp_wait(timeout_seconds: int) -> int:
@@ -475,7 +858,7 @@ def _clamp_wait(timeout_seconds: int) -> int:
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_services_list(
         endpoint_id: int | None = None,
@@ -497,7 +880,7 @@ def register(mcp: FastMCP) -> None:
         eid = resolve_endpoint(endpoint_id, config.default_endpoint)
         params: dict[str, str] = {}
         if stack_filter is not None:
-            if not _STACK_NAME_RE.match(stack_filter):
+            if not _STACK_NAME_RE.fullmatch(stack_filter):
                 raise ValueError(f"Invalid stack_filter: {stack_filter!r}")
             params["filters"] = json.dumps({"label": [f"{_STACK_NAMESPACE_LABEL}={stack_filter}"]})
         services = await client.get(f"/api/endpoints/{eid}/docker/services", params=params)
@@ -505,15 +888,15 @@ def register(mcp: FastMCP) -> None:
         tasks = await _tasks_for_services(client, eid, [str(s.get("ID")) for s in services])
         tasks_by_service = _group_by_service(tasks)
         needs_nodes = any(_service_mode(s.get("Spec") or {})[0] == "global" for s in services)
-        active_nodes = _active_node_count(await _nodes(client, eid)) if needs_nodes else None
+        nodes = await _nodes(client, eid) if needs_nodes else []
         result = [
-            _service_summary(s, tasks_by_service.get(str(s.get("ID")), []), active_nodes)
+            _service_summary(s, tasks_by_service.get(str(s.get("ID")), []), nodes)
             for s in services
         ]
         result.sort(key=lambda s: str(s.get("name") or ""))
         return json.dumps(result, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_service_inspect(
         service_id: str,
@@ -542,7 +925,7 @@ def register(mcp: FastMCP) -> None:
             svc["env_redacted"] = True
         return json.dumps(svc, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_service_tasks(
         service_id: str,
@@ -583,7 +966,7 @@ def register(mcp: FastMCP) -> None:
             ensure_ascii=False,
         )
 
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_service_logs(
         service_id: str,
@@ -604,7 +987,9 @@ def register(mcp: FastMCP) -> None:
 
         Args:
             service_id: Service ID or name
-            tail: Lines to fetch in tail mode (default 100, max 1000)
+            tail: Lines per task to fetch in tail mode (default 100, max 1000).
+                `since` does not lift it: tail_limited=true means the period
+                may hold older lines — raise tail or pass `until` for a window
             since: Only lines newer than this: a duration ("10m", "2h", "1d"),
                 a Unix timestamp or an ISO-8601 datetime
             timestamps: Prefix every line with its timestamp (default false)
@@ -687,31 +1072,14 @@ def register(mcp: FastMCP) -> None:
                 ensure_ascii=False,
             )
 
-        resp = await client.request(
-            "GET",
-            path,
-            params=_log_params(tail, since, timestamps),
-            timeout=config.long_timeout,
-        )
-        output = _parse_docker_stream(resp.content)
-        total_chars = len(output)
-        truncated = total_chars > _MAX_LOG_CHARS
-        if truncated:
-            output = output[:_MAX_LOG_CHARS]
+        fields = await _read_tail_logs(client, path, _log_params(tail, since, timestamps))
         return json.dumps(
-            {
-                "service": service_id,
-                "tail": tail,
-                "since": since,
-                "truncated": truncated,
-                "total_chars": total_chars,
-                "logs": output,
-            },
+            {"service": service_id, "tail": tail, "since": since, **fields},
             indent=2,
             ensure_ascii=False,
         )
 
-    @mcp.tool()
+    @mcp.tool(**DESTROY)
     @tool_error_handler
     async def portainer_service_update(
         service_id: str,
@@ -729,9 +1097,11 @@ def register(mcp: FastMCP) -> None:
         up with portainer_service_wait to know when the rollout converged.
 
         To roll out a new build of the same `:latest` tag, pass image=
-        "<repo>:<tag>" without a digest — Swarm resolves the tag to its
-        current digest at update time. force_restart alone re-creates the
-        tasks with the image digest already pinned in the spec.
+        "<repo>:<tag>" without a digest: every node pulls the tag again when
+        it starts the new task. Swarm does not pin a digest itself, so if the
+        spec already holds that very tag the tasks are force-restarted too.
+        force_restart alone re-creates the tasks with the image already in
+        the spec, including its pinned digest.
 
         Args:
             service_id: Service ID or name
@@ -786,10 +1156,14 @@ def register(mcp: FastMCP) -> None:
                 )
 
         changes: dict[str, Any] = {}
+        force = force_restart
         task_template = spec.setdefault("TaskTemplate", {})
         if image is not None:
             container_spec = task_template.setdefault("ContainerSpec", {})
             changes["image"] = {"from": container_spec.get("Image"), "to": image}
+            # Swarm replaces tasks only when the spec differs, so the same bare
+            # tag would be accepted and neither pulled nor restarted.
+            force = force or (container_spec.get("Image") == image and "@" not in image)
             container_spec["Image"] = image
         if replicas is not None:
             mode = spec.get("Mode") or {}
@@ -799,7 +1173,7 @@ def register(mcp: FastMCP) -> None:
             }
             mode["Replicated"] = {**(mode.get("Replicated") or {}), "Replicas": replicas}
             spec["Mode"] = mode
-        if force_restart:
+        if force:
             current_force = task_template.get("ForceUpdate") or 0
             task_template["ForceUpdate"] = int(current_force) + 1
             changes["force_update"] = task_template["ForceUpdate"]
@@ -835,7 +1209,7 @@ def register(mcp: FastMCP) -> None:
             ensure_ascii=False,
         )
 
-    @mcp.tool()
+    @mcp.tool(**DESTROY)
     @tool_error_handler
     async def portainer_service_rollback(
         service_id: str,
@@ -895,7 +1269,7 @@ def register(mcp: FastMCP) -> None:
             ensure_ascii=False,
         )
 
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_service_wait(
         service_id: str,
@@ -904,10 +1278,15 @@ def register(mcp: FastMCP) -> None:
     ) -> str:
         """Wait for a service's rollout to converge after an update/rollback.
 
-        Polls until the service is healthy (running == desired and the
-        update finished), the update paused on failure, or the timeout
-        elapses. Returns the final service summary with `converged`,
-        `reason`, `timed_out` and the recent task errors.
+        Polls until every replica runs the current spec and has stayed up for
+        a few seconds, the update paused or was rolled back by Swarm, or the
+        timeout elapses. Returns the final service summary with `converged`,
+        `reason`, `timed_out` and the recent task errors. converged=false with
+        timed_out=false means the update failed; after an automatic rollback
+        the previous version runs, so `healthy` can still be true. A service
+        without published ports whose replicas exited with 0 and are not
+        restarted counts as finished; `reason` says so: check that it is a
+        one-shot task.
 
         Args:
             service_id: Service ID or name
@@ -920,34 +1299,11 @@ def register(mcp: FastMCP) -> None:
         client = get_client()
         config = get_config()
         eid = resolve_endpoint(endpoint_id, config.default_endpoint)
-        started = time.monotonic()
-        while True:
-            state = await _service_state(client, eid, service_id)
-            elapsed = round(time.monotonic() - started, 1)
-            update = state.get("update_status")
-            if state["healthy"] and update not in _UPDATE_IN_PROGRESS_STATES:
-                converged, reason = True, "healthy"
-            elif update in _UPDATE_STUCK_STATES and not state.get("cron"):
-                converged, reason = True, f"update {update}: {state.get('update_message')}"
-            elif elapsed >= timeout:
-                converged, reason = False, "timed out"
-            else:
-                await asyncio.sleep(_WAIT_POLL_SECONDS)
-                continue
-            return json.dumps(
-                {
-                    "converged": converged,
-                    "reason": reason,
-                    "timed_out": not converged,
-                    "elapsed_seconds": elapsed,
-                    "timeout_seconds": timeout,
-                    **state,
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
+        return await _wait(
+            lambda: _service_state(client, eid, service_id), _RolloutWatch.service, timeout
+        )
 
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_nodes_list(endpoint_id: int | None = None) -> str:
         """List Swarm nodes with role, availability, state and resources.
@@ -1015,7 +1371,7 @@ def register(mcp: FastMCP) -> None:
         result.sort(key=lambda s: str(s.get("name") or ""))
         return json.dumps(result, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_secrets_list(endpoint_id: int | None = None) -> str:
         """List Swarm secrets (names and metadata only — never the values).
@@ -1025,7 +1381,7 @@ def register(mcp: FastMCP) -> None:
         """
         return await _list_swarm_objects("secrets", endpoint_id)
 
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_configs_list(endpoint_id: int | None = None) -> str:
         """List Swarm configs (names and metadata only — never the content).
@@ -1035,7 +1391,7 @@ def register(mcp: FastMCP) -> None:
         """
         return await _list_swarm_objects("configs", endpoint_id)
 
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_stack_status(
         stack_name: str,
@@ -1047,22 +1403,28 @@ def register(mcp: FastMCP) -> None:
         Start here when asked "is stack X ok / why is X down". Works on Swarm
         (services + tasks) and falls back to container states on a
         standalone Compose endpoint. Cron-driven services are judged on
-        their last run, and only failures newer than the last good task are
-        reported.
+        their last run. recent_task_errors lists failures that nothing has
+        replaced yet and those of the running version in the last 10 minutes.
+        replicas_outdated counts replicas still running the previous spec;
+        rolled_back=true means Swarm rejected the last update by itself.
+        `deployment` appears when Portainer has the stack as deploying, error
+        (see deployment_error: the services may be of the previous version)
+        or inactive (stopped), or could not be asked (unknown). Replicas of a
+        one-shot service that exited with 0 are in replicas_finished.
 
         Args:
             stack_name: Stack name (Swarm namespace / Compose project)
             endpoint_id: Target endpoint ID (uses default if omitted)
         """
-        if not _STACK_NAME_RE.match(stack_name):
+        if not _STACK_NAME_RE.fullmatch(stack_name):
             raise ValueError(f"Invalid stack_name: {stack_name!r}")
         client = get_client()
         config = get_config()
         eid = resolve_endpoint(endpoint_id, config.default_endpoint)
-        body = await _collect_stack(client, eid, stack_name)
+        body = await _stack_state(client, eid, stack_name)
         return json.dumps(body, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_stack_wait(
         stack_name: str,
@@ -1071,9 +1433,15 @@ def register(mcp: FastMCP) -> None:
     ) -> str:
         """Wait for a stack's rollout to converge after stack_update.
 
-        Polls portainer_stack_status until every service is healthy, a
-        service's update paused on failure, or the timeout elapses. Returns
-        the final status with `converged`, `reason` and `timed_out`.
+        Polls portainer_stack_status until Portainer has finished deploying
+        and every service runs its current
+        spec and has stayed up for a few seconds, a service's update paused
+        or was rolled back by Swarm, or the timeout elapses. Returns the final
+        status with `converged`, `reason` (names the services concerned) and
+        `timed_out`. converged=false with timed_out=false means the rollout
+        failed or the stack does not exist. A cron service whose last run
+        failed does not block convergence, nor does a one-shot service that
+        exited with 0; `reason` names both.
 
         Args:
             stack_name: Stack name (Swarm namespace / Compose project)
@@ -1081,40 +1449,34 @@ def register(mcp: FastMCP) -> None:
                 5..PORTAINER_LONG_TIMEOUT)
             endpoint_id: Target endpoint ID (uses default if omitted)
         """
-        if not _STACK_NAME_RE.match(stack_name):
+        if not _STACK_NAME_RE.fullmatch(stack_name):
             raise ValueError(f"Invalid stack_name: {stack_name!r}")
         timeout = _clamp_wait(timeout_seconds)
         client = get_client()
         config = get_config()
         eid = resolve_endpoint(endpoint_id, config.default_endpoint)
-        started = time.monotonic()
-        while True:
-            body = await _collect_stack(client, eid, stack_name)
-            elapsed = round(time.monotonic() - started, 1)
-            done, reason = _stack_converged(body)
-            if not done and elapsed < timeout:
-                await asyncio.sleep(_WAIT_POLL_SECONDS)
-                continue
-            if not done:
-                reason = "timed out"
-            return json.dumps(
-                {
-                    "converged": done,
-                    "reason": reason,
-                    "timed_out": not done,
-                    "elapsed_seconds": elapsed,
-                    "timeout_seconds": timeout,
-                    **body,
-                },
-                indent=2,
-                ensure_ascii=False,
-            )
+        return await _wait(
+            lambda: _stack_state(client, eid, stack_name), _RolloutWatch.stack, timeout
+        )
+
+
+def _container_health(c: dict[str, Any]) -> str | None:
+    """Docker's health check result, which the listing shows only in ``Status``."""
+    m = _HEALTH_RE.search(str(c.get("Status") or ""))
+    return m[1] if m else None
+
+
+def _uptime(status: Any) -> float:
+    """Seconds a container has been up; infinite from a minute on."""
+    m = _UPTIME_RE.match(str(status or ""))
+    return float(m[1] or 0) if m else float("inf")
 
 
 def _container_ok(c: dict[str, Any]) -> bool:
-    """Running, or a one-shot container that exited cleanly (`Exited (0) ...`)."""
+    """Running and not failing its health check, or a one-shot container that
+    exited cleanly (`Exited (0) ...`)."""
     if c.get("State") == "running":
-        return True
+        return _container_health(c) in (None, "healthy")
     return c.get("State") == "exited" and str(c.get("Status") or "").startswith("Exited (0)")
 
 
@@ -1146,14 +1508,15 @@ async def _compose_stack_status(
         entry["containers_total"] += 1
         entry["containers_running"] += int(state == "running")
         entry["containers_ok"] += int(_container_ok(c))
-        entry["containers"].append(
-            {
-                "id": _short(c.get("Id")),
-                "name": (c.get("Names") or ["?"])[0].lstrip("/"),
-                "state": state,
-                "status": c.get("Status"),
-            }
-        )
+        container = {
+            "id": _short(c.get("Id")),
+            "name": (c.get("Names") or ["?"])[0].lstrip("/"),
+            "state": state,
+            "status": c.get("Status"),
+        }
+        if health := _container_health(c):
+            container["health"] = health
+        entry["containers"].append(container)
     summaries = []
     healthy_count = 0
     for entry in sorted(services.values(), key=lambda e: str(e["name"])):

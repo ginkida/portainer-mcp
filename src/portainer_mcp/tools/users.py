@@ -6,6 +6,7 @@ from mcp.server.fastmcp import FastMCP
 
 from ..client import get_client
 from ..errors import tool_error_handler, validate_id
+from .hints import READ
 
 # Whitelist of fields safe to return from /api/users/{id}. Portainer's user
 # object historically includes Password (hashed), TFA secret material and
@@ -25,7 +26,7 @@ _USER_SAFE_FIELDS = frozenset({
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_users_list() -> str:
         """List all Portainer users."""
@@ -40,7 +41,7 @@ def register(mcp: FastMCP) -> None:
             })
         return json.dumps(result, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_user_inspect(user_id: int) -> str:
         """Get details of a specific Portainer user.

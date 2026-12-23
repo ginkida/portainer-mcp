@@ -11,6 +11,7 @@ from ..client import get_client
 from ..config import get_config
 from ..errors import resolve_endpoint, tool_error_handler, validate_filter
 from .containers import _validate_container_id
+from .hints import CREATE, DESTROY, READ
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +19,7 @@ _NETWORK_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.\-]{0,254}$")
 
 
 def _validate_network_name(name: str) -> None:
-    if not _NETWORK_NAME_RE.match(name):
+    if not _NETWORK_NAME_RE.fullmatch(name):
         raise ValueError(
             f"Invalid network name: {name!r}. "
             "Must be alphanumeric with _ . - only, 1-255 chars"
@@ -26,13 +27,16 @@ def _validate_network_name(name: str) -> None:
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_networks_list(
         endpoint_id: int | None = None,
         name_filter: str | None = None,
     ) -> str:
         """List Docker networks on an endpoint.
+
+        Docker's list does not say what is attached; portainer_network_inspect
+        does (its Containers block).
 
         Args:
             endpoint_id: Target endpoint ID (uses default if omitted)
@@ -57,11 +61,11 @@ def register(mcp: FastMCP) -> None:
                 "driver": n.get("Driver"),
                 "scope": n.get("Scope"),
                 "internal": n.get("Internal", False),
-                "containers": len(n.get("Containers") or {}),
+                "attachable": n.get("Attachable", False),
             })
         return json.dumps(result, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_network_inspect(
         network_id: str,
@@ -82,7 +86,7 @@ def register(mcp: FastMCP) -> None:
         )
         return json.dumps(data, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**CREATE)
     @tool_error_handler
     async def portainer_network_create(
         name: str,
@@ -123,7 +127,7 @@ def register(mcp: FastMCP) -> None:
             {"status": "created", "name": name}, indent=2, ensure_ascii=False
         )
 
-    @mcp.tool()
+    @mcp.tool(**DESTROY)
     @tool_error_handler
     async def portainer_network_remove(
         network_id: str,
@@ -147,7 +151,7 @@ def register(mcp: FastMCP) -> None:
             {"status": "removed", "network_id": network_id}, indent=2, ensure_ascii=False
         )
 
-    @mcp.tool()
+    @mcp.tool(**CREATE)
     @tool_error_handler
     async def portainer_network_connect(
         network_id: str,
@@ -180,7 +184,7 @@ def register(mcp: FastMCP) -> None:
             "container_id": container_id,
         }, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**DESTROY)
     @tool_error_handler
     async def portainer_network_disconnect(
         network_id: str,

@@ -352,6 +352,59 @@ def _raw_chunks(resp: httpx.Response) -> AsyncIterator[bytes]:
     return stream.__aiter__()
 
 
+@dataclass
+class _Captured:
+    """A response body read as far as its bounds allowed."""
+
+    data: bytes
+    # Why it stops short: time_limit, idle_timeout, bytes_limit or stream_error.
+    reason: str | None = None
+    error: str | None = None
+
+
+async def _capture_stream(
+    client: PortainerClient,
+    method: str,
+    path: str,
+    *,
+    timeout: float,
+    idle: float | None = None,
+    max_bytes: int = _DEFAULT_LOG_BYTES,
+    **kwargs: Any,
+) -> _Captured:
+    """Read a whole body, but never past ``timeout`` seconds or ``max_bytes``.
+
+    ``client.request`` waits for the end of the body: a command that never
+    stops printing hangs it for good, and a stream Docker leaves open costs
+    the data already received. Here whatever arrived is returned with the
+    reason. ``idle`` additionally bounds the silence once data has started.
+    A failure before the first byte still raises.
+    """
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    async with client.stream(method, path, timeout=timeout, **kwargs) as resp:
+        chunks = _raw_chunks(resp)
+        while True:
+            wait, reason = deadline - time.monotonic(), "time_limit"
+            if data and idle is not None and wait > idle:
+                wait, reason = idle, "idle_timeout"
+            try:
+                chunk = await asyncio.wait_for(chunks.__anext__(), max(wait, 0))
+            except StopAsyncIteration:
+                return _Captured(bytes(data))
+            except asyncio.TimeoutError:
+                return _Captured(bytes(data), reason)
+            except httpx.HTTPError as exc:
+                if not data:
+                    raise
+                error = redact_secrets(str(exc))[:_MAX_REASON_CHARS] or type(exc).__name__
+                return _Captured(bytes(data), "stream_error", error)
+            room = max_bytes - len(data)
+            data.extend(chunk[:room])
+            if len(chunk) > room:
+                return _Captured(bytes(data), "bytes_limit")
+
+
 async def _read_log_lines(
     client: PortainerClient,
     method: str,

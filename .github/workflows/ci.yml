@@ -37,6 +37,23 @@ jobs:
       - name: Test
         run: pytest -q
 
+  oldest-mcp:
+    # pip resolves the newest SDK, so a too low `mcp` floor in pyproject.toml
+    # is only noticed by the user whose environment pins an old one.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        with:
+          python-version: "3.10"
+      - name: Install with the lowest allowed mcp
+        run: |
+          floor=$(sed -nE 's/.*"mcp\[cli\]>=([0-9.]+),.*/\1/p' pyproject.toml)
+          test -n "$floor"
+          pip install -e ".[dev]" "mcp[cli]==$floor"
+      - name: Test
+        run: pytest -q
+
   build:
     # The publish job builds with whatever hatchling is current; make sure a
     # wheel still builds on every push, not only on release day.

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterable
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -9,6 +10,7 @@ from mcp.server.fastmcp import FastMCP
 from ..client import get_client
 from ..config import get_config
 from ..errors import resolve_endpoint, tool_error_handler
+from .hints import DESTROY, READ
 
 logger = logging.getLogger(__name__)
 
@@ -40,7 +42,7 @@ _PRUNE_TARGETS: dict[str, tuple[str, str]] = {
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_docker_info(endpoint_id: int | None = None) -> str:
         """Get Docker system information for an endpoint (OS, CPU, memory, containers count, etc).
@@ -71,10 +73,14 @@ def register(mcp: FastMCP) -> None:
             "swarm_manager": swarm_manager,
         }, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_docker_disk_usage(endpoint_id: int | None = None) -> str:
         """Get Docker disk usage (containers, images, volumes, build cache).
+
+        Image layers shared between images are counted once. The images'
+        reclaimable_mb is a lower bound: layers shared only among unused
+        images are not included. null means Docker did not say.
 
         Args:
             endpoint_id: Target endpoint ID (uses default if omitted)
@@ -84,39 +90,71 @@ def register(mcp: FastMCP) -> None:
         eid = resolve_endpoint(endpoint_id, config.default_endpoint)
         df = await client.get(f"/api/endpoints/{eid}/docker/system/df") or {}
 
-        def _size_mb(b: int) -> float:
-            return round(b / 1_048_576, 1)
+        def _size_mb(sizes: Iterable[int | None]) -> float:
+            # Docker reports -1 for a size it did not compute.
+            return round(sum(max(size or 0, 0) for size in sizes) / 1_048_576, 1)
+
+        def _usage(section: str, legacy: str, *sizes: int | None) -> dict[str, Any]:
+            # Docker 29 answers with ready totals and may leave the object
+            # lists out. With neither, the numbers are unknown.
+            usage = df.get(section)
+            if isinstance(usage, dict):
+                return {
+                    "count": usage.get("TotalCount", 0),
+                    "total_mb": _size_mb([usage.get("TotalSize")]),
+                }
+            if legacy not in df:
+                return {"count": None, "total_mb": None}
+            return {"count": len(df[legacy] or []), "total_mb": _size_mb(sizes)}
 
         images = df.get("Images") or []
         containers = df.get("Containers") or []
         volumes = df.get("Volumes") or []
         build_cache = df.get("BuildCache") or []
 
+        def _own_size(image: dict[str, Any]) -> int:
+            # What removing this image alone frees; unknown (-1) counts as nothing.
+            size, shared = image.get("Size") or 0, image.get("SharedSize") or 0
+            return max(size - shared, 0) if size >= 0 and shared >= 0 else 0
+
+        def _reclaimable(section: str, legacy: str, sizes: Iterable[int | None]) -> float | None:
+            # The list goes first: Docker 29.0-29.3 reports as the images'
+            # Reclaimable the space of those *in use*.
+            usage = df.get(section)
+            if isinstance(usage, dict) and not isinstance(df.get(legacy), list):
+                return _size_mb([usage.get("Reclaimable")])
+            return _size_mb(sizes) if legacy in df else None
+
+        layers = df.get("LayersSize")
+        image_sizes = [layers] if layers else [i.get("Size") for i in images]
+        # A shared cache record is an image layer, counted there already.
+        own_cache = [b for b in build_cache if not b.get("Shared")]
         return json.dumps({
             "images": {
-                "count": len(images),
-                "total_mb": _size_mb(sum(i.get("Size", 0) for i in images)),
-                "reclaimable_mb": _size_mb(
-                    sum(i.get("Size", 0) for i in images if i.get("Containers", 0) == 0)
+                **_usage("ImageUsage", "Images", *image_sizes),
+                "reclaimable_mb": _reclaimable(
+                    "ImageUsage",
+                    "Images",
+                    (_own_size(i) for i in images if i.get("Containers", 0) == 0),
                 ),
             },
-            "containers": {
-                "count": len(containers),
-                "total_mb": _size_mb(sum(c.get("SizeRw", 0) or 0 for c in containers)),
-            },
-            "volumes": {
-                "count": len(volumes),
-                "total_mb": _size_mb(
-                    sum(v.get("UsageData", {}).get("Size", 0) or 0 for v in volumes)
-                ),
-            },
+            "containers": _usage(
+                "ContainerUsage", "Containers", *(c.get("SizeRw") for c in containers)
+            ),
+            "volumes": _usage(
+                "VolumeUsage", "Volumes", *((v.get("UsageData") or {}).get("Size") for v in volumes)
+            ),
             "build_cache": {
-                "count": len(build_cache),
-                "total_mb": _size_mb(sum(b.get("Size", 0) or 0 for b in build_cache)),
+                **_usage("BuildCacheUsage", "BuildCache", *(b.get("Size") for b in own_cache)),
+                "reclaimable_mb": _reclaimable(
+                    "BuildCacheUsage",
+                    "BuildCache",
+                    (b.get("Size") for b in own_cache if not b.get("InUse")),
+                ),
             },
         }, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**DESTROY)
     @tool_error_handler
     async def portainer_docker_prune(
         target: str,

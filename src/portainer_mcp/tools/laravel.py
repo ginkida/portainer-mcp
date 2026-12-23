@@ -26,12 +26,15 @@ from .containers import (
     _STACK_FANOUT_LIMIT,
     _STACK_NAME_RE,
     _cap_lines,
-    _parse_docker_stream,
-    _stack_targets,
+    _display_names,
+    _replica_name,
+    _run_exec,
+    _service_targets,
     _validate_container_id,
     _window_stack_targets,
     _WindowTarget,
 )
+from .hints import EXECUTE, READ
 from .logs import (
     _DEFAULT_LOG_BYTES,
     _DEFAULT_LOG_MATCHES,
@@ -79,6 +82,10 @@ _MTIME_TOLERANCE_SECONDS = 5
 _FILE_ORDER_SLACK_NS = 5 * _NS
 _MAX_TIMEZONE_CHARS = 64
 _MAX_REASON_CHARS = 300
+# Without `since`: \. matches a literal dot, so "productionXERROR" is not one.
+_TAIL_ERROR_PATTERN = r"production\.(ERROR|CRITICAL|EMERGENCY)"
+# Exit codes the tail command reserves for "there was nothing to read".
+_NO_FILE_STATUS = {3: "missing", 4: "not_regular", 5: "unreadable"}
 _EXCEPTION_CLASS = r"[\w\\]{1,255}"
 _EXCEPTION_LOCATION = r"(?P<file>/[^\r\n:]{1,512}):(?P<line>[0-9]{1,10})"
 _MONOLOG_EXCEPTION_RE = re.compile(
@@ -139,6 +146,14 @@ def _exception_site(text: str, entry: dict[str, Any]) -> tuple[str, str, int] | 
     return None
 
 
+def _is_log_record(entry: dict[str, Any]) -> bool:
+    """Tell a JSON log record (Monolog, zap, pino, slog) from a JSON body
+    quoted in a log message."""
+    return "level_name" in entry or (
+        ("level" in entry or "severity" in entry) and ("message" in entry or "msg" in entry)
+    )
+
+
 class _LaravelRecords:
     """Assemble one bounded record at a time for a file or container stream."""
 
@@ -147,6 +162,10 @@ class _LaravelRecords:
         self._stamp: tuple[int, str] | None = None
         self._parts: list[str] = []
         self._remaining = 0
+
+    @property
+    def is_open(self) -> bool:
+        return self._stamp is not None
 
     def start(self, text: str, entry: dict[str, Any], ns: int, stamp: str) -> None:
         self.finish()
@@ -420,10 +439,26 @@ async def _laravel_window(
 ) -> str:
     groups: dict[tuple[str, str, int], _ExceptionGroup] = {}
     file_max_counts: dict[_FileKey, int] = {}
+    # Apart from the exceptions', so plain lines can't use up their room.
+    ungrouped_max_counts: dict[_FileKey, int] = {}
     ungrouped = 0
     omitted = 0
     sem = asyncio.Semaphore(_STACK_FANOUT_LIMIT)
     base = f"/api/endpoints/{eid}/docker"
+
+    def counted_elsewhere(
+        max_counts: dict[_FileKey, int], file_counts: dict[_FileKey, int], key: _FileKey
+    ) -> bool:
+        # Replicas that mount the SAME file (same head checksum) each read
+        # every entry: keep the largest multiplicity across them. Separate
+        # files are separate events and add up. Events repeated in the
+        # same second within one file are still counted.
+        count = file_counts.get(key, 0) + 1
+        file_counts[key] = count
+        if count <= max_counts.get(key, 0):
+            return True
+        max_counts[key] = count
+        return False
 
     def record(
         text: str,
@@ -437,8 +472,18 @@ async def _laravel_window(
         site = _exception_site(text, entry)
         if site is None:
             level = entry.get("level")
-            if _ERROR_LINE_RE.search(text) or (isinstance(level, int) and level >= 400):
-                ungrouped += 1
+            if not _ERROR_LINE_RE.search(text) and not (isinstance(level, int) and level >= 400):
+                return
+            if file_counts is not None:
+                # No site to tell entries apart: the text stands in for it. Past
+                # the key limit an entry counts per replica rather than not at all.
+                key = (file_id, ns, ("", "", hash(text)))
+                tracked = (
+                    key in ungrouped_max_counts or len(ungrouped_max_counts) < _MAX_FILE_RECORD_KEYS
+                )
+                if tracked and counted_elsewhere(ungrouped_max_counts, file_counts, key):
+                    return
+            ungrouped += 1
             return
         group = groups.get(site)
         if group is None and len(groups) >= _MAX_LARAVEL_GROUP_KEYS:
@@ -446,19 +491,11 @@ async def _laravel_window(
             return
         if file_counts is not None:
             key = (file_id, ns, site)
-            previous = file_max_counts.get(key)
-            if previous is None and len(file_max_counts) >= _MAX_FILE_RECORD_KEYS:
+            if key not in file_max_counts and len(file_max_counts) >= _MAX_FILE_RECORD_KEYS:
                 omitted += 1
                 return
-            # Replicas that mount the SAME file (same head checksum) each read
-            # every entry: keep the largest multiplicity across them. Separate
-            # files are separate events and add up. Events repeated in the
-            # same second within one file are still counted.
-            count = file_counts.get(key, 0) + 1
-            file_counts[key] = count
-            if previous is not None and count <= previous:
+            if counted_elsewhere(file_max_counts, file_counts, key):
                 return
-            file_max_counts[key] = count
         ts = (ns, timestamp)
         if group is None:
             group = groups[site] = _ExceptionGroup(ts, ts)
@@ -493,7 +530,13 @@ async def _laravel_window(
                     async for stream, text, ns, timestamp in lines:
                         stream_name = "tty_merged" if stream is None else "stderr"
                         stamp, payload, entry = _laravel_record(text)
-                        if stamp is not None or entry or _STDERR_HEADER_RE.match(text):
+                        # A multi-line message may quote an HTTP response: a
+                        # JSON line ends an open record only if it is a record.
+                        if (
+                            stamp is not None
+                            or (entry and (not records.is_open or _is_log_record(entry)))
+                            or _STDERR_HEADER_RE.match(text)
+                        ):
                             records.start(payload, entry, ns, timestamp)
                         else:
                             records.append(text)
@@ -589,7 +632,7 @@ async def _laravel_window(
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_laravel_errors(
         stack_name: str,
@@ -620,7 +663,10 @@ def register(mcp: FastMCP) -> None:
         stopped containers are outside this scan.
 
         Without `since`, returns the tail of production.ERROR/CRITICAL/EMERGENCY
-        lines from laravel.log in the legacy response format.
+        lines from laravel.log in the legacy response format. A container with
+        no readable log has a `status` (missing / not_regular / unreadable)
+        instead of a silent 0; one whose command failed is listed in
+        containers_failed with its failure_reasons.
 
         Args:
             stack_name: Stack name prefix (e.g. "taylor", "blog", "somnlyx")
@@ -632,7 +678,7 @@ def register(mcp: FastMCP) -> None:
             max_bytes: Window byte limit per source per container (default 32 MiB, max 1 GiB)
             timezone: Override for naive file timestamps, as an IANA name or UTC offset
         """
-        if not _STACK_NAME_RE.match(stack_name):
+        if not _STACK_NAME_RE.fullmatch(stack_name):
             raise ValueError(f"Invalid stack_name: {stack_name!r}")
         tail = max(1, min(tail, 200))
         window = _LogWindow.parse(since, until)
@@ -660,7 +706,7 @@ def register(mcp: FastMCP) -> None:
                 zone_override,
                 deadline,
             )
-        targets = _stack_targets(containers, stack_name)
+        targets = _window_stack_targets(containers, stack_name)
 
         if not targets:
             return json.dumps(
@@ -696,57 +742,61 @@ def register(mcp: FastMCP) -> None:
         # shell, so an unbounded fan-out over a big stack could overwhelm the host.
         sem = asyncio.Semaphore(_STACK_FANOUT_LIMIT)
 
-        async def _fetch_laravel_errors(
-            cid: str,
-            name: str,
-        ) -> tuple[str, str, str]:
-            safe_tail = int(tail)
-            # grep -E (ERE) is portable; \. matches a literal dot so we don't
-            # also catch e.g. "productionXERROR".
-            cmd = (
-                f'grep -E "production\\.(ERROR|CRITICAL|EMERGENCY)" '
-                f"{log_path} 2>/dev/null | tail -{safe_tail}"
-            )
-            exec_body = {
-                "AttachStdout": True,
-                "AttachStderr": True,
-                "Cmd": ["sh", "-c", cmd],
-            }
-            async with sem:
-                try:
-                    exec_resp = await client.post(
-                        f"/api/endpoints/{eid}/docker/containers/{cid}/exec",
-                        json=exec_body,
-                    )
-                    exec_id = exec_resp["Id"]
-                    start_resp = await client.request(
-                        "POST",
-                        f"/api/endpoints/{eid}/docker/exec/{exec_id}/start",
-                        json={"Detach": False, "Tty": False},
-                        timeout=config.long_timeout,
-                    )
-                    output = _parse_docker_stream(start_resp.content)
-                except Exception:
-                    # Keep details out of the tool output; log them server-side.
-                    logger.exception("laravel_errors exec failed for %s", name)
-                    output = "exec failed"
-            return name, cid, output
+        log_file = shlex.quote(log_path)
+        # The exit code of the pipeline is tail's, so finding nothing is still 0.
+        # -a: one NUL byte in the log must not turn its lines into "binary file matches".
+        cmd = (
+            f"[ -e {log_file} ] || exit 3; [ -f {log_file} ] || exit 4; "
+            f"[ -r {log_file} ] || exit 5; "
+            f'grep -a -E "{_TAIL_ERROR_PATTERN}" {log_file} 2>/dev/null | tail -{tail}'
+        )
 
+        async def _fetch_laravel_errors(target: _WindowTarget) -> tuple[list[str], dict[str, Any]]:
+            async with sem:
+                output, exit_code, partial = await _run_exec(
+                    client, eid, target.id, {"Cmd": ["sh", "-c", cmd]}, target.headers
+                )
+            if status := _NO_FILE_STATUS.get(exit_code):
+                return [], {"status": status}
+            # Docker reports a command it could not start in the output itself.
+            # With the exit code unknown, only log lines prove that grep ran.
+            if exit_code != 0 and (exit_code != -1 or not re.search(_TAIL_ERROR_PATTERN, output)):
+                cause = f"exit code {exit_code}" if exit_code != -1 else "no exit code reported"
+                if partial.get("truncation_reason"):
+                    cause += f" ({partial['truncation_reason']})"
+                said = output.strip()
+                raise PortainerResponseError(f"{cause}: {said}" if said else cause)
+            return [ln for ln in output.splitlines() if ln.strip()], {
+                key: partial[key] for key in ("truncation_reason", "stream_error") if key in partial
+            }
+
+        # return_exceptions=True so one container's failure yields partial
+        # results instead of aborting the whole scan.
         results = await asyncio.gather(
-            *[_fetch_laravel_errors(cid, name) for cid, name in targets],
+            *map(_fetch_laravel_errors, targets), return_exceptions=True
         )
 
         container_results = {}
         # Same pre-serialization output budget as stack_logs_errors.
         remaining = _MAX_LOG_CHARS
         truncated = False
-        for name, cid, output in results:
-            lines = [ln for ln in output.splitlines() if ln.strip()]
+        failure_reasons: dict[str, str] = {}
+        for name, target, result in zip(_display_names(targets), targets, results, strict=True):
+            if isinstance(result, Exception):
+                failure_reasons[name] = _failure_reason(result)
+                logger.warning(
+                    "laravel_errors exec failed for %s: %s", target.name, failure_reasons[name]
+                )
+                continue
+            if isinstance(result, BaseException):
+                raise result
+            lines, notes = result
             kept, dropped = _cap_lines(lines, remaining)
             remaining -= sum(len(ln) + 1 for ln in kept)
-            truncated = truncated or dropped
+            truncated = truncated or dropped or "truncation_reason" in notes
             container_results[name] = {
-                "container_id": cid,
+                "container_id": target.id[:12],
+                **notes,
                 "errors_found": len(lines),
                 "errors": kept,
             }
@@ -754,7 +804,15 @@ def register(mcp: FastMCP) -> None:
         return json.dumps(
             {
                 "stack": stack_name,
-                "containers_scanned": len(targets),
+                "containers_scanned": len(container_results),
+                **(
+                    {
+                        "containers_failed": list(failure_reasons),
+                        "failure_reasons": failure_reasons,
+                    }
+                    if failure_reasons
+                    else {}
+                ),
                 "log_path": log_path,
                 "truncated": truncated,
                 "containers": container_results,
@@ -763,7 +821,7 @@ def register(mcp: FastMCP) -> None:
             ensure_ascii=False,
         )
 
-    @mcp.tool()
+    @mcp.tool(**EXECUTE)
     @tool_error_handler
     async def portainer_laravel_tinker(
         stack_name: str,
@@ -777,12 +835,15 @@ def register(mcp: FastMCP) -> None:
         database records, checking model state, running one-off fixes,
         and debugging application issues.
 
+        Code that never ends returns what it printed once the time limit
+        passes, but keeps running. exit_code is -1 when it is unknown.
+
         Args:
             stack_name: Stack name prefix (e.g. "taylor", "blog", "somnlyx")
             code: PHP code to execute (will be passed to tinker --execute)
             endpoint_id: Target endpoint ID (uses default if omitted)
         """
-        if not _STACK_NAME_RE.match(stack_name):
+        if not _STACK_NAME_RE.fullmatch(stack_name):
             raise ValueError(f"Invalid stack_name: {stack_name!r}")
         if len(code) > 4096:
             raise ValueError("Code too long (max 4096 chars)")
@@ -796,9 +857,7 @@ def register(mcp: FastMCP) -> None:
             params={"all": "false"},
         )
 
-        # Find the first running backend container for the stack (matches
-        # Swarm, plain-Compose and Compose-v1 naming — see _stack_targets).
-        backends = _stack_targets(containers, stack_name, service="backend")
+        backends = _service_targets(containers, stack_name, "backend")
         if not backends:
             return json.dumps(
                 {
@@ -807,7 +866,8 @@ def register(mcp: FastMCP) -> None:
                 indent=2,
                 ensure_ascii=False,
             )
-        target_id, target_name = backends[0]
+        target = backends[0]
+        target_id, target_name = target.id[:12], _replica_name(target.name)
 
         # Redact the full code before truncating the preview, so a secret
         # split across the cut can never land in the log half-masked.
@@ -821,34 +881,10 @@ def register(mcp: FastMCP) -> None:
 
         # Escape single quotes in code for safe shell embedding
         safe_code = code.replace("'", "'\\''")
-        exec_body = {
-            "AttachStdout": True,
-            "AttachStderr": True,
-            "Cmd": [
-                "sh",
-                "-c",
-                f"cd /var/www/app && php artisan tinker --execute='{safe_code}'",
-            ],
-        }
-        exec_resp = await client.post(
-            f"/api/endpoints/{eid}/docker/containers/{target_id}/exec",
-            json=exec_body,
+        command = f"cd /var/www/app && php artisan tinker --execute='{safe_code}'"
+        output, exit_code, fields = await _run_exec(
+            client, eid, target_id, {"Cmd": ["sh", "-c", command]}, target.headers
         )
-        exec_id = exec_resp["Id"]
-
-        start_resp = await client.request(
-            "POST",
-            f"/api/endpoints/{eid}/docker/exec/{exec_id}/start",
-            json={"Detach": False, "Tty": False},
-            timeout=config.long_timeout,
-        )
-        output = _parse_docker_stream(start_resp.content)
-
-        inspect = await client.get(
-            f"/api/endpoints/{eid}/docker/exec/{exec_id}/json",
-        )
-        # `or {}`: never lose the exec output over a flaky metadata read.
-        exit_code = (inspect or {}).get("ExitCode", -1)
 
         if len(output) > _MAX_LOG_CHARS:
             output = output[:_MAX_LOG_CHARS] + "\n... truncated"
@@ -859,6 +895,7 @@ def register(mcp: FastMCP) -> None:
                 "container_id": target_id,
                 "exit_code": exit_code,
                 "output": output,
+                **fields,
             },
             indent=2,
             ensure_ascii=False,

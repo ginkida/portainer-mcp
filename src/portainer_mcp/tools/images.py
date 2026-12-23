@@ -7,11 +7,19 @@ import re
 from typing import Any
 from urllib.parse import quote, urlsplit
 
+import httpx
 from mcp.server.fastmcp import FastMCP
 
 from ..client import PortainerClient, get_client
 from ..config import get_config
-from ..errors import error_response, resolve_endpoint, tool_error_handler, validate_id
+from ..errors import (
+    error_response,
+    http_error_detail,
+    resolve_endpoint,
+    tool_error_handler,
+    validate_id,
+)
+from .hints import DESTROY, PULL, READ
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +35,8 @@ _IMAGE_REF_RE = re.compile(
 )
 # A tag on its own (no `/`, no `@`): what `image_pull(tag=)` must look like.
 _IMAGE_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,127}$")
+# `:tag` and/or `@digest` at the end of a reference.
+_IMAGE_SUFFIX_RE = re.compile(r"(?::[A-Za-z0-9_.\-]+)?(?:@[a-z0-9]+:[a-fA-F0-9]+)?$")
 # Base64 (standard or URL-safe), with or without padding.
 _REGISTRY_AUTH_RE = re.compile(r"^[A-Za-z0-9+/_\-]+={0,2}$")
 # Cap on the /images/create progress stream we buffer before scanning for
@@ -35,7 +45,7 @@ _MAX_PULL_RESPONSE_BYTES = 5_000_000
 
 
 def _validate_image_ref(ref: str) -> None:
-    if not _IMAGE_REF_RE.match(ref) or ".." in ref:
+    if not _IMAGE_REF_RE.fullmatch(ref) or ".." in ref:
         raise ValueError(
             f"Invalid image reference: {ref!r}. "
             "Expected format: [registry/]name[:tag][@algo:digest], "
@@ -129,6 +139,30 @@ def _registry_host(url: Any) -> str:
     return f"{host}:{port}"
 
 
+def _registry_path(reg: dict[str, Any]) -> str:
+    """Path a registry is limited to (``group/project``), or ``""`` for the host.
+
+    ``/v2`` is the registry API root some people paste, not part of an image name.
+    """
+    url = str(reg.get("URL") or "").strip().partition("://")
+    path = (url[2] or url[0]).partition("/")[2].strip("/").lower()
+    return "" if path in ("v1", "v2") else path
+
+
+def _image_path(image: str, host: str) -> str:
+    """The image's repository path on its registry, without tag and digest."""
+    first, _, rest = _IMAGE_SUFFIX_RE.sub("", image).partition("/")
+    if host != _DOCKER_HUB:
+        return rest.lower()
+    # On Docker Hub the host is optional, and official images live in library/.
+    path = rest if "." in first else f"{first}/{rest}".strip("/")
+    return (path if "/" in path else f"library/{path}").lower()
+
+
+def _is_under(path: str, image_path: str) -> bool:
+    return not path or image_path == path or image_path.startswith(path + "/")
+
+
 async def match_registry_id(
     client: PortainerClient, eid: int, image: str
 ) -> tuple[int | None, str]:
@@ -138,10 +172,14 @@ async def match_registry_id(
     stored in Portainer without the caller having to know the registry id.
     Uses the endpoint-scoped listing (``/api/endpoints/{id}/registries``):
     the global ``/api/registries`` is admin-only, and the scoped one returns
-    exactly the registries this user may use on this endpoint. Tolerant: a
+    exactly the registries this user may use on this endpoint. A registry
+    whose URL carries a path serves only images below it (Portainer 2.45.6
+    enforces that by silently dropping the credentials), and among several on
+    one host the most specific wins — for GitLab entries, which Portainer
+    stores one per project, by the project path. Tolerant: a
     failed listing just means "no match" — the Docker call then proceeds
     anonymously and the label says why. More than one registry on the same
-    host (GitLab: one per project; two Hub accounts) also means anonymous —
+    host (two Hub accounts) also means anonymous —
     guessing would fail a private pull while looking authorised, while a
     public image must keep working; the label carries the candidate ids.
     """
@@ -154,7 +192,8 @@ async def match_registry_id(
     if not isinstance(registries, list):
         logger.warning("Unexpected registry listing body while matching %s", image)
         return None, CRED_LISTING_ODD
-    matches: list[int] = []
+    image_path = _image_path(image, host)
+    ranked: list[tuple[int, int]] = []  # (how specific, registry id)
     for reg in registries:
         if not isinstance(reg, dict) or not reg.get("Authentication"):
             continue  # an unauthenticated entry injects nothing
@@ -164,10 +203,20 @@ async def match_registry_id(
         reg_host = _registry_host(reg.get("URL"))
         if host == _DOCKER_HUB:
             hub_type = reg.get("Type") == _DOCKERHUB_REGISTRY_TYPE
-            if hub_type or reg_host in _DOCKER_HUB_HOSTS:
-                matches.append(rid)
+            path = _registry_path(reg)
+            if (hub_type or reg_host in _DOCKER_HUB_HOSTS) and _is_under(path, image_path):
+                ranked.append((len(path), rid))
         elif reg_host == host:
-            matches.append(rid)
+            path = _registry_path(reg)
+            if not _is_under(path, image_path):
+                continue
+            gitlab = reg.get("Gitlab")
+            project = gitlab.get("ProjectPath") if isinstance(gitlab, dict) else None
+            if isinstance(project, str) and _is_under(project.strip("/").lower(), image_path):
+                path = max(path, project.strip("/"), key=len)
+            ranked.append((len(path), rid))
+    best = max((rank for rank, _ in ranked), default=0)
+    matches = [rid for rank, rid in ranked if rank == best]
     if not matches:
         return None, CRED_NONE
     if len(matches) > 1:
@@ -225,7 +274,7 @@ def portainer_registry_auth_header(registry_id: int) -> str:
 
 
 def _validate_registry_auth(auth: str) -> None:
-    if len(auth) > 8192 or not _REGISTRY_AUTH_RE.match(auth):
+    if len(auth) > 8192 or not _REGISTRY_AUTH_RE.fullmatch(auth):
         raise ValueError(
             "Invalid registry_auth: expected base64-encoded JSON "
             "({\"username\":..,\"password\":..,\"serveraddress\":..})"
@@ -258,7 +307,7 @@ def _scan_pull_stream(text: str) -> list[str]:
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_images_list(
         endpoint_id: int | None = None,
@@ -291,7 +340,7 @@ def register(mcp: FastMCP) -> None:
             })
         return json.dumps(result, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_image_inspect(
         image_id: str,
@@ -313,7 +362,7 @@ def register(mcp: FastMCP) -> None:
         )
         return json.dumps(data, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**PULL)
     @tool_error_handler
     async def portainer_image_pull(
         image_name: str,
@@ -355,7 +404,7 @@ def register(mcp: FastMCP) -> None:
                 f"image_name {image_name!r} already carries a tag or digest; "
                 "pass the tag via the tag argument instead"
             )
-        if not _IMAGE_TAG_RE.match(tag):
+        if not _IMAGE_TAG_RE.fullmatch(tag):
             raise ValueError(f"Invalid tag: {tag!r}. Must match {_IMAGE_TAG_RE.pattern}")
         client = get_client()
         config = get_config()
@@ -368,14 +417,23 @@ def register(mcp: FastMCP) -> None:
             "AUDIT: Pulling image %s:%s on endpoint %d (registry_id=%s, credentials=%s)",
             image_name, tag, eid, registry_id, credentials,
         )
-        resp = await client.request(
-            "POST",
-            f"/api/endpoints/{eid}/docker/images/create",
-            params={"fromImage": image_name, "tag": tag},
-            headers=headers,
-            # Pulls routinely run for minutes; the default timeout would abort them.
-            timeout=config.long_timeout,
-        )
+        try:
+            resp = await client.request(
+                "POST",
+                f"/api/endpoints/{eid}/docker/images/create",
+                params={"fromImage": image_name, "tag": tag},
+                headers=headers,
+                # Pulls routinely run for minutes; the default timeout would abort them.
+                timeout=config.long_timeout,
+            )
+        except httpx.HTTPStatusError as exc:
+            # What fails before the first progress event (no such tag, access
+            # denied) is an HTTP error; later failures are in the body below.
+            return error_response(
+                "Image pull failed",
+                f"HTTP {exc.response.status_code}: {http_error_detail(exc)}"
+                + registry_hint(registry_id, credentials),
+            )
 
         # Docker streams progress as line-delimited JSON. A successful HTTP
         # status does NOT mean the pull succeeded — errors are in the body.
@@ -384,10 +442,11 @@ def register(mcp: FastMCP) -> None:
         body = resp.content
         if len(body) > _MAX_PULL_RESPONSE_BYTES:
             logger.warning(
-                "Image pull response is %d bytes; scanning first %d",
+                "Image pull response is %d bytes; scanning the last %d",
                 len(body), _MAX_PULL_RESPONSE_BYTES,
             )
-            body = body[:_MAX_PULL_RESPONSE_BYTES]
+            # A failed pull says so in its last event.
+            body = body[-_MAX_PULL_RESPONSE_BYTES:]
         errors = _scan_pull_stream(body.decode("utf-8", errors="replace"))
         if errors:
             return error_response(
@@ -401,7 +460,7 @@ def register(mcp: FastMCP) -> None:
             "credentials": credentials,
         }, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**DESTROY)
     @tool_error_handler
     async def portainer_image_remove(
         image_id: str,
@@ -426,7 +485,7 @@ def register(mcp: FastMCP) -> None:
             {"status": "removed", "image_id": image_id}, indent=2, ensure_ascii=False
         )
 
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_registries_list() -> str:
         """List registries configured in Portainer (id, name, URL, type).

@@ -31,7 +31,9 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "mcp[cli]>=1.2.0,<2.0.0",
+    # Older releases crash at import: before 1.14 on our string annotations,
+    # up to 1.21.0 on a private function that current pydantic no longer has.
+    "mcp[cli]>=1.21.1,<2.0.0",
     "httpx>=0.27,<1.0.0",
     # zoneinfo has no system database on Windows (laravel_errors timezone=).
     "tzdata; sys_platform == 'win32'",

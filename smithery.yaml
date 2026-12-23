@@ -45,6 +45,10 @@ startCommand:
         type: string
         description: "Proactive JWT refresh interval in seconds; keep below Portainer's session timeout (default 8h)"
         default: "25200"
+      portainerReadOnly:
+        type: string
+        description: "Set to true to register only the tools that change nothing"
+        default: "false"
       portainerEnableLaravelTools:
         type: string
         description: "Set to true to register the Laravel helper tools (laravel_errors, laravel_tinker)"
@@ -65,6 +69,7 @@ startCommand:
         PORTAINER_HTTP_MAX_CONNECTIONS: config.portainerHttpMaxConnections ?? '100',
         PORTAINER_HTTP_MAX_KEEPALIVE: config.portainerHttpMaxKeepalive ?? '20',
         PORTAINER_JWT_TTL: config.portainerJwtTtl ?? '25200',
+        PORTAINER_READ_ONLY: config.portainerReadOnly ?? 'false',
         PORTAINER_ENABLE_LARAVEL_TOOLS: config.portainerEnableLaravelTools ?? 'false'
       }
     })

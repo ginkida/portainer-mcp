@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
+import time
 from typing import Any
 
 import httpx
@@ -12,12 +14,17 @@ from ..client import PortainerClient, get_client
 from ..config import get_config
 from ..errors import (
     REDACTED,
+    PortainerResponseError,
+    error_response,
     redact_compose_text,
     redact_env_pairs,
+    redact_secrets,
     resolve_endpoint,
     tool_error_handler,
     validate_id,
 )
+from .containers import _is_not_swarm_manager
+from .hints import CREATE, DESTROY, ENSURE, READ
 
 logger = logging.getLogger(__name__)
 
@@ -39,9 +46,16 @@ _MAX_ENV_PAIRS = 500
 # Portainer stack Type values (portainer.StackType).
 _SWARM_STACK_TYPE = 1
 
+# Portainer stack Status values (portainer.StackStatus). Since 2.41 a create or
+# update only queues the deployment and answers with `deploying`; the outcome
+# shows up on the stack later. Up to 2.40 the call itself deploys.
+_STACK_STATUS = {1: "active", 2: "inactive", 3: "deploying", 4: "error"}
+_STATUS_INACTIVE, _STATUS_DEPLOYING, _STATUS_ERROR = 2, 3, 4
+_DEPLOY_POLL_SECONDS = 2.0
+
 
 def _validate_stack_name(name: str) -> None:
-    if not _STACK_NAME_RE.match(name):
+    if not _STACK_NAME_RE.fullmatch(name):
         raise ValueError(
             f"Invalid stack name: {name!r}. Must match ^[a-zA-Z0-9][a-zA-Z0-9_\\-]{{0,63}}$"
         )
@@ -69,7 +83,7 @@ def _validate_env(env: dict[str, str] | None, env_remove: list[str] | None) -> N
     if len(names) > _MAX_ENV_PAIRS:
         raise ValueError(f"Too many env entries ({len(names)}, max {_MAX_ENV_PAIRS})")
     for name in names:
-        if not isinstance(name, str) or not _ENV_NAME_RE.match(name):
+        if not isinstance(name, str) or not _ENV_NAME_RE.fullmatch(name):
             raise ValueError(
                 f"Invalid env variable name: {name!r}. Must match ^[A-Za-z_][A-Za-z0-9_]{{0,255}}$"
             )
@@ -105,6 +119,63 @@ async def _load_stack(client: PortainerClient, stack_id: int) -> dict[str, Any]:
     if not isinstance(stack, dict):
         raise ValueError(f"Stack {stack_id} not found or returned no data")
     return stack
+
+
+def _deployment_error(stack: dict[str, Any]) -> str:
+    """Portainer's newest deployment message for a stack, redacted."""
+    history = stack.get("DeploymentStatus")
+    for entry in reversed(history if isinstance(history, list) else []):
+        if isinstance(entry, dict) and entry.get("Message"):
+            return redact_secrets(str(entry["Message"]))
+    return "Portainer reported no reason"
+
+
+async def _settle_deployment(client: PortainerClient, stack: Any, deadline: float) -> Any:
+    """Follow a queued deployment until Portainer reports its outcome.
+
+    Returns the newest stack object; its Status is still ``deploying`` when
+    the deadline passed first. The deployment is already accepted, so a
+    failed poll is retried rather than reported as a failed deployment.
+    """
+    while (
+        isinstance(stack, dict)
+        and stack.get("Status") == _STATUS_DEPLOYING
+        and isinstance(stack.get("Id"), int)
+        and time.monotonic() < deadline
+    ):
+        await asyncio.sleep(_DEPLOY_POLL_SECONDS)
+        try:
+            stack = await _load_stack(client, stack["Id"])
+        except (httpx.HTTPError, PortainerResponseError, ValueError) as exc:
+            logger.warning("Polling a stack deployment failed: %s", redact_secrets(str(exc)))
+    return stack
+
+
+def _public_stack(stack: dict[str, Any]) -> dict[str, Any]:
+    """Portainer's stack object with credentials masked and Status named."""
+    out = dict(stack)
+    if isinstance(out.get("Env"), list):
+        out["Env"] = redact_env_pairs(out["Env"])
+    history = out.get("DeploymentStatus")
+    if isinstance(history, list):
+        out["DeploymentStatus"] = [
+            {**entry, "Message": redact_secrets(str(entry["Message"]))}
+            if isinstance(entry, dict) and entry.get("Message")
+            else entry
+            for entry in history
+        ]
+    if out.get("Status") in _STACK_STATUS:
+        out["status_name"] = _STACK_STATUS[out["Status"]]
+    return out
+
+
+def _deploy_failed(stack: dict[str, Any]) -> str:
+    """A new stack whose deployment failed; it exists in Portainer all the same."""
+    return error_response(
+        "Stack deployment failed",
+        f"Stack {stack.get('Id')} ({stack.get('Name')!r}) was saved, but its deployment "
+        f"failed: {_deployment_error(stack)}",
+    )
 
 
 async def _stack_endpoint(
@@ -146,7 +217,7 @@ async def _stack_endpoint(
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_stacks_list() -> str:
         """List all Portainer stacks."""
@@ -161,6 +232,7 @@ def register(mcp: FastMCP) -> None:
                     "type": s.get("Type"),
                     "type_name": "swarm" if s.get("Type") == _SWARM_STACK_TYPE else "compose",
                     "status": s.get("Status"),
+                    "status_name": _STACK_STATUS.get(s.get("Status"), "unknown"),
                     "endpoint_id": s.get("EndpointId"),
                     "creation_date": s.get("CreationDate"),
                     "update_date": s.get("UpdateDate"),
@@ -168,7 +240,7 @@ def register(mcp: FastMCP) -> None:
             )
         return json.dumps(result, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_stack_inspect(stack_id: int, reveal_env: bool = False) -> str:
         """Get details of a stack including its compose file content.
@@ -186,6 +258,8 @@ def register(mcp: FastMCP) -> None:
         validate_id(stack_id, "stack_id")
         client = get_client()
         stack = await _load_stack(client, stack_id)
+        content: str | None
+        file_error: str | None = None
         try:
             file_resp = await client.get(f"/api/stacks/{stack_id}/file") or {}
             content = file_resp.get("StackFileContent") or ""
@@ -203,16 +277,25 @@ def register(mcp: FastMCP) -> None:
                 stack_id,
                 exc.response.status_code,
             )
-            content = ""
-        if not reveal_env:
+            # null, not "": an empty string reads as "this stack has an empty file".
+            content = None
+            file_error = redact_secrets(
+                f"HTTP {exc.response.status_code}: {exc.response.text[:500]}"
+            )
+        env = stack.get("Env")
+        stack = _public_stack(stack)
+        if reveal_env:
+            if env is not None:
+                stack["Env"] = env
+        elif content is not None:
             content = redact_compose_text(content)
-            if isinstance(stack.get("Env"), list):
-                stack["Env"] = redact_env_pairs(stack["Env"])
         stack["ComposeFileContent"] = content
+        if file_error is not None:
+            stack["compose_file_error"] = file_error
         stack["env_redacted"] = not reveal_env
         return json.dumps(stack, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**CREATE)
     @tool_error_handler
     async def portainer_stack_deploy(
         name: str,
@@ -221,6 +304,10 @@ def register(mcp: FastMCP) -> None:
         endpoint_id: int | None = None,
     ) -> str:
         """Deploy a new stack from a docker-compose string.
+
+        Waits for the deployment Portainer runs. status_name "deploying" in
+        the answer means it had not finished in time: check again with
+        portainer_stack_inspect, do not deploy twice.
 
         Args:
             name: Name of the new stack
@@ -242,13 +329,19 @@ def register(mcp: FastMCP) -> None:
             sorted(env) if env else [],
         )
 
-        # Detect Swarm vs standalone to use the correct API path
+        # Detect Swarm vs standalone to use the correct API path. Only a clear
+        # "no Swarm here" selects standalone: a Swarm that fails to answer must
+        # stop the deploy, or its services would come up as plain containers.
+        deadline = time.monotonic() + config.long_timeout
         swarm_id = None
         try:
             swarm_info = await client.get(f"/api/endpoints/{eid}/docker/swarm")
-            swarm_id = swarm_info.get("ID")
-        except Exception:
-            logger.debug("Endpoint %d is not a Swarm node, using standalone deploy", eid)
+            swarm_id = swarm_info.get("ID") if isinstance(swarm_info, dict) else None
+        except httpx.HTTPStatusError as exc:
+            # 404: a Docker-compatible engine without the Swarm API (Podman).
+            if exc.response.status_code != 404 and not _is_not_swarm_manager(exc):
+                raise
+            logger.debug("Endpoint %d is not a Swarm manager, using standalone deploy", eid)
 
         body: dict[str, Any] = {
             "Name": name,
@@ -265,16 +358,19 @@ def register(mcp: FastMCP) -> None:
             f"/api/stacks/create/{deploy_type}/string",
             params={"endpointId": eid},
             json=body,
-            # Portainer deploys synchronously (image pulls included).
+            # Up to 2.40 Portainer deploys inside this call (image pulls included).
             timeout=config.long_timeout,
         )
-        if result:
-            if isinstance(result, dict) and isinstance(result.get("Env"), list):
-                result["Env"] = redact_env_pairs(result["Env"])
-            return json.dumps(result, indent=2, ensure_ascii=False)
-        return json.dumps({"status": "deployed", "name": name}, indent=2, ensure_ascii=False)
+        result = await _settle_deployment(client, result, deadline)
+        if isinstance(result, dict) and result:
+            if result.get("Status") == _STATUS_ERROR:
+                return _deploy_failed(result)
+            body = {**_public_stack(result), "deploy_type": deploy_type}
+        else:
+            body = {"status": "deployed", "name": name, "deploy_type": deploy_type}
+        return json.dumps(body, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**DESTROY)
     @tool_error_handler
     async def portainer_stack_update(
         stack_id: int,
@@ -291,7 +387,11 @@ def register(mcp: FastMCP) -> None:
         The stack's stored Env variables are always preserved: Portainer
         replaces the whole Env list on every update, so this tool reads the
         current list first and merges your changes into it. Omit every
-        optional argument to simply redeploy the stack as it is.
+        optional argument to simply redeploy the stack as it is. A stopped
+        stack is started by an update.
+
+        Waits for the deployment Portainer runs. status "deploying" means it
+        had not finished in time: check again with portainer_stack_inspect.
 
         To pick up a newly pushed build of a `:latest` image, pass
         pull_image=true — a plain redeploy reuses the image already on the
@@ -323,7 +423,9 @@ def register(mcp: FastMCP) -> None:
         # Always read the stack first: we need its Env (to preserve it), its
         # Prune option (default "as configured"), and its endpoint.
         stack = await _load_stack(client, stack_id)
-        if stack.get("GitConfig") and not detach_from_git:
+        # WorkflowID: newer versions hide GitConfig from a user who may not
+        # read the stack's git source, yet still detach it on update.
+        if (stack.get("GitConfig") or stack.get("WorkflowID")) and not detach_from_git:
             # Portainer's update-by-content handler sets GitConfig = nil: the
             # stack silently stops following its repository.
             raise ValueError(
@@ -357,6 +459,7 @@ def register(mcp: FastMCP) -> None:
             effective_pull,
         )
 
+        new_file = compose_content is not None
         if compose_content is None:
             file_resp = await client.get(f"/api/stacks/{stack_id}/file") or {}
             compose_content = file_resp.get("StackFileContent") or ""
@@ -375,28 +478,45 @@ def register(mcp: FastMCP) -> None:
             "RepullImageAndRedeploy": effective_pull,
             "PullImage": effective_pull,
         }
+        deadline = time.monotonic() + config.long_timeout
         result = await client.put(
             f"/api/stacks/{stack_id}",
             params={"endpointId": eid},
             json=body,
-            # Synchronous redeploy; with pull_image it also pulls every image.
+            # Up to 2.40 a synchronous redeploy, with every image pull inside.
             timeout=config.long_timeout,
         )
-        summary = {
-            "status": "updated",
+        result = await _settle_deployment(client, result, deadline)
+        deploy_status = result.get("Status") if isinstance(result, dict) else None
+        if deploy_status == _STATUS_ERROR:
+            # Depending on its version and the stack type Portainer puts the old
+            # compose file back, but only after it has set this status.
+            retry = (
+                " Portainer may have restored the previous compose file:"
+                " pass compose_content again when retrying."
+                if new_file
+                else ""
+            )
+            return error_response(
+                "Stack deployment failed",
+                f"Stack {stack_id} ({stack.get('Name')!r}): the deployment failed: "
+                f"{_deployment_error(result)}. The new Env and prune setting are stored.{retry}",
+            )
+        summary: dict[str, Any] = {
+            "status": "deploying" if deploy_status == _STATUS_DEPLOYING else "updated",
             "stack_id": stack_id,
             "endpoint_id": eid,
             "prune": effective_prune,
             "pull_image": effective_pull,
             "env_names": sorted(merged_env),
         }
+        if stack.get("Status") == _STATUS_INACTIVE:
+            summary["warning"] = "The stack was stopped; this update started it."
         if isinstance(result, dict):
-            if isinstance(result.get("Env"), list):
-                result["Env"] = redact_env_pairs(result["Env"])
-            return json.dumps({**summary, "stack": result}, indent=2, ensure_ascii=False)
+            summary["stack"] = _public_stack(result)
         return json.dumps(summary, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**DESTROY)
     @tool_error_handler
     async def portainer_stack_delete(
         stack_id: int,
@@ -418,14 +538,19 @@ def register(mcp: FastMCP) -> None:
             stack.get("Name"),
             eid,
         )
-        await client.delete(f"/api/stacks/{stack_id}", params={"endpointId": eid})
+        await client.delete(
+            f"/api/stacks/{stack_id}",
+            params={"endpointId": eid},
+            # Portainer answers after `compose down`, stop grace periods included.
+            timeout=get_config().long_timeout,
+        )
         return json.dumps(
             {"status": "deleted", "stack_id": stack_id, "endpoint_id": eid},
             indent=2,
             ensure_ascii=False,
         )
 
-    @mcp.tool()
+    @mcp.tool(**ENSURE)
     @tool_error_handler
     async def portainer_stack_start(
         stack_id: int,
@@ -448,16 +573,14 @@ def register(mcp: FastMCP) -> None:
             timeout=get_config().long_timeout,
         )
         if isinstance(result, dict):
-            if isinstance(result.get("Env"), list):
-                result["Env"] = redact_env_pairs(result["Env"])
-            return json.dumps(result, indent=2, ensure_ascii=False)
+            return json.dumps(_public_stack(result), indent=2, ensure_ascii=False)
         return json.dumps(
             {"status": "started", "stack_id": stack_id, "endpoint_id": eid},
             indent=2,
             ensure_ascii=False,
         )
 
-    @mcp.tool()
+    @mcp.tool(**DESTROY)
     @tool_error_handler
     async def portainer_stack_stop(
         stack_id: int,
@@ -480,9 +603,7 @@ def register(mcp: FastMCP) -> None:
             timeout=get_config().long_timeout,
         )
         if isinstance(result, dict):
-            if isinstance(result.get("Env"), list):
-                result["Env"] = redact_env_pairs(result["Env"])
-            return json.dumps(result, indent=2, ensure_ascii=False)
+            return json.dumps(_public_stack(result), indent=2, ensure_ascii=False)
         return json.dumps(
             {"status": "stopped", "stack_id": stack_id, "endpoint_id": eid},
             indent=2,

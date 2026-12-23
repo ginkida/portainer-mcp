@@ -10,6 +10,7 @@ from mcp.server.fastmcp import FastMCP
 from ..client import get_client
 from ..config import get_config
 from ..errors import resolve_endpoint, tool_error_handler, validate_filter
+from .hints import DESTROY, ENSURE, READ
 
 logger = logging.getLogger(__name__)
 
@@ -17,7 +18,7 @@ _VOLUME_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.\-]{0,254}$")
 
 
 def _validate_volume_name(name: str) -> None:
-    if not _VOLUME_NAME_RE.match(name):
+    if not _VOLUME_NAME_RE.fullmatch(name):
         raise ValueError(
             f"Invalid volume name: {name!r}. "
             "Must be alphanumeric with _ . - only, 1-255 chars"
@@ -25,7 +26,7 @@ def _validate_volume_name(name: str) -> None:
 
 
 def register(mcp: FastMCP) -> None:
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_volumes_list(
         endpoint_id: int | None = None,
@@ -61,7 +62,7 @@ def register(mcp: FastMCP) -> None:
             })
         return json.dumps(result, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**READ)
     @tool_error_handler
     async def portainer_volume_inspect(
         volume_name: str,
@@ -82,7 +83,7 @@ def register(mcp: FastMCP) -> None:
         )
         return json.dumps(data, indent=2, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(**ENSURE)
     @tool_error_handler
     async def portainer_volume_create(
         name: str,
@@ -116,7 +117,7 @@ def register(mcp: FastMCP) -> None:
             {"status": "created", "name": name}, indent=2, ensure_ascii=False
         )
 
-    @mcp.tool()
+    @mcp.tool(**DESTROY)
     @tool_error_handler
     async def portainer_volume_remove(
         volume_name: str,
@@ -127,7 +128,8 @@ def register(mcp: FastMCP) -> None:
 
         Args:
             volume_name: Volume name
-            force: Force removal even if in use (default false)
+            force: Remove the volume even if its driver fails to delete the
+                data (default false). A volume in use is never removed.
             endpoint_id: Target endpoint ID (uses default if omitted)
         """
         _validate_volume_name(volume_name)
@@ -137,8 +139,12 @@ def register(mcp: FastMCP) -> None:
         logger.info(
             "AUDIT: Removing volume %r (force=%s) on endpoint %d", volume_name, force, eid
         )
+        path = f"/api/endpoints/{eid}/docker/volumes/{volume_name}"
+        if force:
+            # A forced delete of a name that does not exist succeeds.
+            await client.get(path)
         await client.delete(
-            f"/api/endpoints/{eid}/docker/volumes/{volume_name}",
+            path,
             params={"force": "true" if force else "false"},
         )
         return json.dumps(
