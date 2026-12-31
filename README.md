@@ -19,7 +19,7 @@ An MCP (Model Context Protocol) server that gives AI assistants — Claude, Copi
 
 - **Natural language DevOps** — Ask your AI assistant to deploy a stack, check container logs, or pull an image.
 - **Swarm-native** — Services, tasks and nodes as first-class tools (`docker service ls/ps/logs/update` equivalents plus a per-stack health summary); stack deploys auto-detect Swarm vs standalone.
-- **Safe by default** — Input validation, path traversal protection, sensitive field filtering, credential masking in stack/service inspect, `[REDACTED]` values can never be written back, and force-remove disabled by default.
+- **Safe by default** — Input validation, path traversal protection, sensitive field filtering, credential masking in every inspect tool, `[REDACTED]` values can never be written back, and force-remove disabled by default.
 - **Read-only mode** — `PORTAINER_READ_ONLY=true` exposes only the tools that change nothing. In normal mode every tool carries MCP `readOnlyHint` / `destructiveHint` annotations, so a client can auto-approve reads and ask before the rest.
 - **Token auth** — Use a Portainer access token (`PORTAINER_API_KEY`) instead of an admin password.
 - **Works everywhere** — Claude Desktop, Claude Code, Cursor, Windsurf, VS Code, Continue.dev.
@@ -234,7 +234,7 @@ All 53 tools are listed below with their parameters and descriptions (55 with th
 | Tool | Description |
 |---|---|
 | `portainer_stacks_list()` | List all stacks with id, name, type (`swarm`/`compose`), status (`status_name`: `active`, `inactive`, `deploying`, `error`), endpoint_id. |
-| `portainer_stack_inspect(stack_id, reveal_env?)` | Get stack details, its Env variables and the compose file. Credential-looking values (`*PASSWORD`, `*SECRET`, `*TOKEN`, `*KEY`, DSNs, …) are masked as `[REDACTED]` unless `reveal_env=true`. If Portainer cannot return the file, `ComposeFileContent` is null and `compose_file_error` says why. |
+| `portainer_stack_inspect(stack_id, reveal_env?)` | Get stack details, its Env variables and the compose file. By default, `[REDACTED]` masks credential-looking Env and compose values, credentials in the Git URL and the redeploy webhook ID. `reveal_env=true` shows them. `GitConfig.Authentication.Password` is always omitted. If Portainer cannot return the file, `ComposeFileContent` is null and `compose_file_error` says why. |
 | `portainer_stack_deploy(name, compose_content, env?, endpoint_id?)` | Deploy a new stack with optional Env variables. Auto-detects Swarm vs standalone; a Swarm that fails to answer stops the deploy instead of falling back. Waits for the outcome (see below). |
 | `portainer_stack_update(stack_id, compose_content?, env?, env_remove?, prune?, pull_image?, detach_from_git?, endpoint_id?)` | Redeploy a stack. **The stored Env variables are always preserved** (Portainer replaces the whole list on every update; the tool reads it first and merges `env` / `env_remove` into it). `prune` defaults to the stack's current setting; `pull_image=true` is Portainer's "Re-pull image and redeploy" — required to roll out a new build of a `:latest` tag. A compose file containing `[REDACTED]` is rejected. A git-backed stack is refused unless `detach_from_git=true` (Portainer would silently drop the git link). `endpoint_id` is derived from the stack itself. Waits for the outcome (see below); updating a stopped stack starts it, and the result says so. |
 | `portainer_stack_status(stack_name, endpoint_id?)` | Health summary: every service with running/desired replicas, update state, the failures nothing has replaced yet and those of the running version in the last 10 minutes. `replicas_outdated` counts replicas still on the previous spec, `rolled_back` marks an update Swarm reverted by itself, `deployment` a stack Portainer reports as deploying, failed or stopped. Cron-driven services (swarm-cronjob labels) are judged on their last run, not on replicas. Falls back to container states on a standalone endpoint (or for a Compose project on a manager). |
@@ -253,10 +253,10 @@ error with Portainer's message, and one still running is reported as
 | Tool | Description |
 |---|---|
 | `portainer_services_list(endpoint_id?, stack_filter?)` | `docker service ls`: every service with stack, image (tag and digest separated), mode, **running/desired** replicas, published ports and update status. |
-| `portainer_service_inspect(service_id, reveal_env?, endpoint_id?)` | Full service definition (spec, previous spec, update status). Credential-looking `Env` values are masked unless `reveal_env=true`. |
+| `portainer_service_inspect(service_id, reveal_env?, endpoint_id?)` | Full service definition (spec, previous spec, update status). Credential-looking values in `Env`, the command, labels and driver options are masked unless `reveal_env=true`. |
 | `portainer_service_tasks(service_id, limit?, endpoint_id?)` | `docker service ps`: tasks by slot with state, node hostname, container id and the scheduler / start **error** — the first place to look when replicas won't come up. |
 | `portainer_service_logs(service_id, tail?, since?, timestamps?, endpoint_id?, until?, max_matches?, max_bytes?)` | Aggregated task logs across nodes. Use `since` with `until` or an explicit window limit to return the latest lines in the window. |
-| `portainer_service_update(service_id, image?, replicas?, force_restart?, registry_id?, endpoint_id?)` | `docker service update`: change the image, scale, or `--force` a restart (reads the current spec + version, submits it back). Pass `image` without a digest to pull the tag's current build (also when the tag is unchanged); `force_restart` alone re-creates tasks with the pinned digest. Portainer's stored registry credentials are used automatically when the image host matches a configured registry (or pass `registry_id`). |
+| `portainer_service_update(service_id, image?, replicas?, force_restart?, registry_id?, endpoint_id?)` | `docker service update`: change the image, scale, or `--force` a restart (reads the current spec + version, submits it back). Pass `image` without a digest to pull the tag's current build (also when the tag is unchanged); `force_restart` alone re-creates tasks with the pinned digest. When you supply `image`, the tool automatically matches a registry. An explicit `registry_id` must match the new image, or the service's current image if you omit `image`. See [Images](#images). |
 | `portainer_service_rollback(service_id, endpoint_id?)` | `docker service rollback`: revert to the previous spec (requires a prior update). |
 | `portainer_service_wait(service_id, timeout_seconds?, endpoint_id?)` | Same as `stack_wait` for one service. Returns the service summary with `converged` / `reason` and recent task errors. |
 | `portainer_secrets_list(endpoint_id?)` | Swarm secrets: names and metadata only, never values. |
@@ -268,7 +268,7 @@ error with Portainer's message, and one still running is reported as
 | Tool | Description |
 |---|---|
 | `portainer_containers_list(endpoint_id?, show_all?, name_filter?, stack_filter?)` | List containers with their `stack` and `service` (from Swarm/Compose labels). Set `show_all=true` to include stopped; `name_filter` applies a server-side Docker name filter; `stack_filter` keeps only one stack's containers. `node` names the Swarm node when Portainer's agent reports it. |
-| `portainer_container_inspect(container_id, endpoint_id?, node?)` | Get detailed container info. |
+| `portainer_container_inspect(container_id, endpoint_id?, node?, reveal_env?)` | Get detailed container info. Credential-looking values in `Env`, the command, labels and log options are masked unless `reveal_env=true`. |
 | `portainer_container_start(container_id, endpoint_id?, node?)` | Start a stopped container (`already_started` if it was running). |
 | `portainer_container_stop(container_id, endpoint_id?, node?)` | Stop a running container (`already_stopped` if it was not running). |
 | `portainer_container_restart(container_id, endpoint_id?, node?)` | Restart a container. |
@@ -360,17 +360,26 @@ and the `error` of a failed source are reported per container and source under
 | Tool | Description |
 |---|---|
 | `portainer_images_list(endpoint_id?, reference_filter?)` | List images with tags and sizes. `reference_filter` applies a server-side filter (e.g. `nginx:1.25`). |
-| `portainer_image_inspect(image_id, endpoint_id?)` | Get detailed image info. Accepts `name:tag` or `name@sha256:digest`. |
-| `portainer_image_pull(image_name, tag?, registry_id?, registry_auth?, endpoint_id?)` | Pull an image. `tag` defaults to `"latest"`. For a registry configured in Portainer the stored credentials are supplied by Portainer itself — the registry is matched automatically by the image's host (`reg.example.com/app` → the Portainer registry with that URL; Docker Hub images match a DockerHub-type registry), or pass `registry_id` explicitly; `registry_id=0` forces an anonymous pull (an explicit empty auth, so a stale stored token is bypassed); a registry whose URL (or GitLab project) has a path serves images below that path, the most specific one winning; when several fit equally the pull stays anonymous and `credentials` names the candidate ids. A failed pull reports which credentials were used. No password passes through the model. The result reports `registry_id` and how `credentials` were chosen. `registry_auth` (base64 JSON `{"username":..,"password":..,"serveraddress":..}`) is only for registries Portainer doesn't know. The pull-progress stream is parsed and any `errorDetail` is surfaced as a tool error. |
+| `portainer_image_inspect(image_id, endpoint_id?, reveal_env?)` | Get detailed image info. Accepts `name:tag` or `name@sha256:digest`. Credential-looking values in `Env`, the command and labels are masked unless `reveal_env=true`. |
+| `portainer_image_pull(image_name, tag?, registry_id?, registry_auth?, endpoint_id?)` | Pull an image. `tag` defaults to `"latest"`. Portainer supplies stored credentials. Automatic selection matches the image host and prefers the most specific registry URL or GitLab project path. If several match equally, the pull stays anonymous and `credentials` lists the candidate IDs. The result reports `registry_id` and `credentials`, including on pull failures. Use `registry_auth` (base64 JSON `{"username":..,"password":..,"serveraddress":..}`) only for registries Portainer doesn't know. The pull-progress stream is parsed and any `errorDetail` is surfaced as a tool error. |
 | `portainer_image_remove(image_id, endpoint_id?)` | Remove an image. |
 | `portainer_registries_list()` | Registries configured in Portainer (id, name, URL, type, authentication flag) — the `registry_id` source for pulls and service updates. |
+
+For both pulls and service updates, a positive `registry_id` selects a registry
+from the target endpoint. The call stops if the registry list is unreadable,
+the ID is unavailable, or the image falls outside the registry's host, port
+or URL path. For example, `reg.example:5000/team` covers
+`reg.example:5000/team/app`. Short names such as `nginx` and `team/app`
+match Docker Hub. Ports 80 and 443 are treated as default ports.
+`registry_id=0` forces anonymous access even if a stored token is stale.
+Raw `registry_auth` must encode a JSON object and cannot contain `registryId`.
 
 ### Volumes
 
 | Tool | Description |
 |---|---|
 | `portainer_volumes_list(endpoint_id?, name_filter?)` | List Docker volumes. `name_filter` applies a server-side name filter. |
-| `portainer_volume_inspect(volume_name, endpoint_id?)` | Get detailed volume info. |
+| `portainer_volume_inspect(volume_name, endpoint_id?, reveal_env?)` | Get detailed volume info. Credential-looking driver options (a network share's `password=`) and labels are masked unless `reveal_env=true`. |
 | `portainer_volume_create(name, driver?, labels?, endpoint_id?)` | Create a volume. `driver` defaults to `"local"`. |
 | `portainer_volume_remove(volume_name, force?, endpoint_id?)` | Remove a volume. `force` defaults to false; a name that does not exist is an error either way. |
 
@@ -379,7 +388,7 @@ and the `error` of a failed source are reported per container and source under
 | Tool | Description |
 |---|---|
 | `portainer_networks_list(endpoint_id?, name_filter?)` | List Docker networks with driver and scope. Docker does not list attached containers here; use `network_inspect`. `name_filter` applies a server-side name filter. |
-| `portainer_network_inspect(network_id, endpoint_id?)` | Get detailed network info. |
+| `portainer_network_inspect(network_id, endpoint_id?, reveal_env?)` | Get detailed network info. Credential-looking driver options and labels are masked unless `reveal_env=true`. |
 | `portainer_network_create(name, driver?, internal?, labels?, endpoint_id?)` | Create a network. `driver` defaults to `"bridge"` (use `"overlay"` for Swarm). |
 | `portainer_network_remove(network_id, endpoint_id?)` | Remove a network. |
 | `portainer_network_connect(network_id, container_id, endpoint_id?)` | Attach a container to a network. |
@@ -439,7 +448,7 @@ The agent will call `portainer_service_tasks("arena-etl_worker")` and read the t
 - **SSL verification** enabled by default. Only disable for self-signed certificates.
 - **Input validation** — container IDs, image references (incl. digests), stack names, volume/network names are regex-validated before any API call. Path traversal (`..`) is blocked.
 - **Sensitive field filtering** — `endpoint_inspect` strips TLS certificates, Azure credentials and security settings; `user_inspect` whitelists safe fields and hides password/TFA material; `registries_list` never returns registry credentials.
-- **Credential masking** — `stack_inspect` and `service_inspect` mask Env values whose *name* looks like a credential (and any `user:pass@` inside URLs) as `[REDACTED]`; `reveal_env=true` shows them. A compose file or Env value containing `[REDACTED]` is refused by `stack_update`, so a masked value can never overwrite a real one. `stack_update` preserves the stack's stored Env on every redeploy.
+- **Credential masking** — `stack_inspect`, `service_inspect`, `container_inspect`, `image_inspect`, `volume_inspect` and `network_inspect` mask Env values, labels and driver options whose *name* looks like a credential, secret flags in commands (`--requirepass x`) and any `user:pass@` inside URLs as `[REDACTED]`; `reveal_env=true` shows them. This guards against accidental leaks into the model's context, not against an agent that asks for the values. A compose file or Env value containing `[REDACTED]` is refused by `stack_update`, so a masked value can never overwrite a real one. `stack_update` preserves the stack's stored Env on every redeploy.
 - **Audit logging** — every mutating operation (deploy, delete, remove, pull, start, stop, exec, tinker) is logged to stderr with parameters.
 - **No hardcoded credentials** — all secrets come from environment variables. Optional `X-Registry-Auth` for private-registry image pulls is passed in via parameter, never persisted.
 - **Container removal** — `force` defaults to `false` to prevent accidental deletion of running containers.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import functools
 import json
 import time
@@ -750,6 +751,85 @@ async def test_stack_inspect_says_when_the_compose_file_is_unreadable(docker: In
     assert _CANARY not in json.dumps(body)
 
 
+_GIT_STACK: dict[str, Any] = {
+    "GitConfig": {
+        "URL": f"https://deploy:{_CANARY}@git.example/app.git",
+        "ReferenceName": "refs/heads/main",
+        "Authentication": {"Username": "deploy", "Password": "git-password-canary"},
+    },
+    "AutoUpdate": {"Webhook": "webhook-canary", "Interval": "5m"},
+    # A future field repeating the same URL must get the same mask.
+    "Sources": [{"Origin": f"https://deploy:{_CANARY}@git.example/app.git"}],
+}
+
+
+async def test_stack_inspect_masks_a_token_in_a_url_query(docker: Install) -> None:
+    stack = {"GitConfig": {"URL": f"https://git-secrets:8443?token={_CANARY}"}}
+    docker({"GET /api/stacks/5": stack, "GET /api/stacks/5/file": {}})
+    body = await _call("stack_inspect", stack_id=5)
+    assert _CANARY not in json.dumps(body)
+    assert body["GitConfig"]["URL"].startswith("https://git-secrets:8443?")
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+async def test_stack_inspect_git_credentials(docker: Install, read_only: bool) -> None:
+    docker({"GET /api/stacks/5": _GIT_STACK, "GET /api/stacks/5/file": {}})
+    server = _server(enable_laravel_tools=False, read_only=read_only)
+    result: Any = await server.call_tool("portainer_stack_inspect", {"stack_id": 5})
+    assert "canary" not in result[0].text
+    body = json.loads(result[0].text)
+    assert body["env_redacted"] is True
+    assert body["GitConfig"] == {
+        "URL": "https://[REDACTED]@git.example/app.git",
+        "ReferenceName": "refs/heads/main",
+        "Authentication": {"Username": "deploy"},
+    }
+    assert body["AutoUpdate"] == {"Webhook": "[REDACTED]", "Interval": "5m"}
+    assert body["Sources"] == [{"Origin": "https://[REDACTED]@git.example/app.git"}]
+
+    result = await server.call_tool("portainer_stack_inspect", {"stack_id": 5, "reveal_env": True})
+    body = json.loads(result[0].text)
+    assert body["env_redacted"] is False
+    assert body["GitConfig"]["URL"] == _GIT_STACK["GitConfig"]["URL"]
+    assert body["AutoUpdate"] == _GIT_STACK["AutoUpdate"]
+    assert body["Sources"] == _GIT_STACK["Sources"]
+    assert "Password" not in body["GitConfig"]["Authentication"]
+    assert "git-password-canary" not in result[0].text
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://git.example/app.git",
+        "ssh://git@git.example/app.git",
+        "https://git-secrets:8443/team/code.git",
+        "ssh://git@git-secrets:2222/team/code.git",
+    ],
+)
+async def test_stack_inspect_keeps_public_git_settings(docker: Install, url: str) -> None:
+    stack = {"GitConfig": {"URL": url, "Authentication": None}, "AutoUpdate": {"Webhook": ""}}
+    docker({"GET /api/stacks/5": stack, "GET /api/stacks/5/file": {}})
+    body = await _call("stack_inspect", stack_id=5)
+    assert body["GitConfig"] == stack["GitConfig"]
+    assert body["AutoUpdate"] == stack["AutoUpdate"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("stack_deploy", {"name": "blog", "compose_content": "services: {}"}),
+        ("stack_update", {"stack_id": 5}),
+        ("stack_start", {"stack_id": 5}),
+        ("stack_stop", {"stack_id": 5}),
+    ],
+)
+async def test_returned_stacks_mask_git_credentials(tool: str, args: dict[str, Any]) -> None:
+    _use(_Portainer(_GIT_STACK))
+    body = await _call(tool, **args)
+    assert "GitConfig" in body.get("stack", body)
+    assert "canary" not in json.dumps(body)
+
+
 @pytest.mark.parametrize(
     ("status", "message", "standalone"),
     [
@@ -800,6 +880,159 @@ def _registry(rid: int, url: str, project: str | None = None) -> dict[str, Any]:
 
 
 _GITLAB = [_registry(1, "gl.io", "A/x"), _registry(2, "gl.io", "a/y")]
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "current"),
+    [
+        ("image_pull", {"image_name": "other.io/app"}, ""),
+        ("service_update", {"service_id": "api", "image": "other.io/app:v2"}, "reg.io:5000/app"),
+        ("service_update", {"service_id": "api", "force_restart": True}, "other.io/app:v1"),
+        ("service_update", {"service_id": "api", "replicas": 2}, "other.io/app:v1"),
+    ],
+)
+async def test_explicit_registry_must_match_the_target_host(
+    docker: Install, tool: str, args: dict[str, Any], current: str
+) -> None:
+    spec = {"TaskTemplate": {"ContainerSpec": {"Image": current}}, "Mode": {"Replicated": {}}}
+    fake = docker(
+        {
+            "GET /services/api": {"Version": {"Index": 7}, "Spec": spec},
+            "GET /api/endpoints/1/registries": [
+                _registry(3, f"https://user:{_CANARY}@reg.io:5000/v2/"),
+                _registry(4, "other.io"),
+            ],
+            "POST /images/create": {},
+            "POST /services/api/update": {},
+        }
+    )
+    body = await _call(tool, **args, registry_id=3)
+    assert body["error"] == "Validation error"
+    assert "reg.io:5000" in body["details"] and "other.io" in body["details"]
+    assert _CANARY not in json.dumps(body)
+    assert all(r.method == "GET" and "X-Registry-Auth" not in r.headers for r in fake.requests)
+
+
+@pytest.mark.parametrize(
+    ("image", "registry"),
+    [
+        ("nginx", {"Id": 3, "Type": 6, "URL": "docker.io"}),
+        ("team/app", {"Id": 3, "Type": 6}),
+        ("team/app", _registry(3, "https://index.docker.io/v1/")),
+        ("nginx", _registry(3, "docker.io/library")),
+        ("web.app", _registry(3, "docker.io/library/web.app")),
+        ("reg.io:5000/team/app", _registry(3, "https://REG.io:5000/team/")),
+        ("reg.io:443/team", _registry(3, "reg.io/team")),
+    ],
+)
+async def test_explicit_registry_sends_verified_id(
+    docker: Install, image: str, registry: dict[str, Any]
+) -> None:
+    fake = docker(
+        {
+            "GET /api/endpoints/7/registries": [registry],
+            "POST /api/endpoints/7/docker/images/create": {},
+        }
+    )
+    body = await _call("image_pull", image_name=image, registry_id=3, endpoint_id=7)
+    assert body["registry_id"] == 3 and body["credentials"] == "portainer"
+    lookup, pull = fake.requests
+    assert lookup.url.path == "/api/endpoints/7/registries"
+    assert pull.url.params["fromImage"] == image
+    assert json.loads(base64.b64decode(pull.headers["X-Registry-Auth"])) == {"registryId": 3}
+
+
+@pytest.mark.parametrize(
+    "listing",
+    [
+        httpx.Response(403),
+        {"unexpected": True},
+        [_registry(4, "reg.io:5000")],
+        [_registry(3, "reg.io:5000"), _registry(3, "other.io")],
+        [_registry(3, "reg.io:5001")],
+        [_registry(3, "reg.io:5000/tea")],
+        [_registry(3, "https://[bad")],
+    ],
+)
+async def test_pull_refuses_unverified_registry(docker: Install, listing: Any) -> None:
+    fake = docker({"GET /api/endpoints/1/registries": listing, "POST /images/create": {}})
+    body = await _call("image_pull", image_name="reg.io:5000/team/app", registry_id=3)
+    assert body["error"] == "Validation error" and "registry_id" in body["details"]
+    assert [r.method for r in fake.requests] == ["GET"]
+
+
+@pytest.mark.parametrize(
+    ("image", "registry", "args"),
+    [
+        ("reg.io:5000/team/app:latest", "reg.io:5000/team", {"force_restart": True}),
+        ("nginx:1.27", "docker.io/library/nginx", {"replicas": 2}),
+        ("reg.io/app:release..2", "reg.io", {"replicas": 2}),
+        ("[2001:db8::1]:5000/team/app:v1", "[2001:db8::1]:5000", {"force_restart": True}),
+    ],
+)
+async def test_service_rechecks_registry_for_pinned_image(
+    docker: Install, image: str, registry: str, args: dict[str, Any]
+) -> None:
+    pinned = image + "@sha256:" + "a" * 64
+    spec = {"TaskTemplate": {"ContainerSpec": {"Image": pinned}}, "Mode": {"Replicated": {}}}
+    fake = docker(
+        {
+            "GET /services/api": {"Version": {"Index": 7}, "Spec": spec},
+            "GET /api/endpoints/1/registries": [_registry(3, registry)],
+            "POST /services/api/update": {},
+        }
+    )
+    body = await _call("service_update", service_id="api", registry_id=3, **args)
+    assert body["status"] == "updated" and body["credentials"] == "portainer"
+    update = fake.requests[-1]
+    assert json.loads(update.content)["TaskTemplate"]["ContainerSpec"]["Image"] == pinned
+    assert json.loads(base64.b64decode(update.headers["X-Registry-Auth"])) == {"registryId": 3}
+    fake.replies["GET /api/endpoints/1/registries"] = httpx.Response(403)
+    body = await _call("service_update", service_id="api", registry_id=3, **args)
+    assert body["error"] == "Validation error" and "registry_id" in body["details"]
+    assert [r for r in fake.requests if r.method == "POST"] == [update]
+
+
+async def test_service_without_image_cannot_assume_docker_hub(docker: Install) -> None:
+    fake = docker(
+        {
+            "GET /services/api": {"Version": {"Index": 7}, "Spec": {}},
+            "GET /api/endpoints/1/registries": [_registry(3, "docker.io")],
+            "POST /services/api/update": {},
+        }
+    )
+    body = await _call("service_update", service_id="api", force_restart=True, registry_id=3)
+    assert body["error"] == "Validation error" and "image" in body["details"]
+    assert all(r.method == "GET" for r in fake.requests)
+
+
+@pytest.mark.parametrize("key", ["registryId", "RegistryID"])
+async def test_raw_auth_cannot_select_stored_credentials(docker: Install, key: str) -> None:
+    fake = docker({"POST /images/create": {}})
+    auth = base64.b64encode(json.dumps({key: 3}).encode()).decode()
+    body = await _call("image_pull", image_name="other.io/app", registry_auth=auth)
+    assert body["error"] == "Validation error" and "registry_id" in body["details"]
+    assert not fake.requests
+
+
+@pytest.mark.parametrize("data", [b"not-json", b"[]"])
+async def test_raw_auth_requires_a_json_object(docker: Install, data: bytes) -> None:
+    fake = docker({"POST /images/create": {}})
+    auth = base64.b64encode(data).decode()
+    body = await _call("image_pull", image_name="reg.io/app", registry_auth=auth)
+    assert body["error"] == "Validation error" and "registry_auth" in body["details"]
+    assert not fake.requests
+
+
+@pytest.mark.parametrize("urlsafe", [False, True])
+async def test_raw_docker_auth_passes_through(docker: Install, urlsafe: bool) -> None:
+    fake = docker({"POST /images/create": {}})
+    auth = images.encode_registry_auth("user", "dummy???", "reg.io")
+    if urlsafe:
+        auth = base64.urlsafe_b64encode(base64.b64decode(auth)).decode().rstrip("=")
+    body = await _call("image_pull", image_name="reg.io/app", registry_auth=auth)
+    assert body["credentials"] == "explicit"
+    assert [r.headers["X-Registry-Auth"] for r in fake.requests] == [auth]
 
 
 @pytest.mark.parametrize(

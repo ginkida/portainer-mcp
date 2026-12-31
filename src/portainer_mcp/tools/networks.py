@@ -9,7 +9,7 @@ from mcp.server.fastmcp import FastMCP
 
 from ..client import get_client
 from ..config import get_config
-from ..errors import resolve_endpoint, tool_error_handler, validate_filter
+from ..errors import inspect_response, resolve_endpoint, tool_error_handler, validate_filter
 from .containers import _validate_container_id
 from .hints import CREATE, DESTROY, READ
 
@@ -70,12 +70,17 @@ def register(mcp: FastMCP) -> None:
     async def portainer_network_inspect(
         network_id: str,
         endpoint_id: int | None = None,
+        reveal_env: bool = False,
     ) -> str:
         """Get detailed information about a Docker network.
+
+        Credential-looking values in its driver options and labels are masked
+        as [REDACTED] unless reveal_env=true.
 
         Args:
             network_id: Network ID or name
             endpoint_id: Target endpoint ID (uses default if omitted)
+            reveal_env: Return credential values unmasked (default false)
         """
         _validate_network_name(network_id)
         client = get_client()
@@ -84,7 +89,7 @@ def register(mcp: FastMCP) -> None:
         data = await client.get(
             f"/api/endpoints/{eid}/docker/networks/{network_id}",
         )
-        return json.dumps(data, indent=2, ensure_ascii=False)
+        return inspect_response(data, reveal_env)
 
     @mcp.tool(**CREATE)
     @tool_error_handler

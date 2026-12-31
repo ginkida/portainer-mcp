@@ -91,8 +91,8 @@ _QUOTED_KEY_RE = re.compile(
 )
 _FLOW_KEY_RE = re.compile(r"[{,]\s{0,16}(?P<name>[A-Za-z_][\w.\-]{0,127})\s{0,16}:\s{1,16}")
 _SECRET_FLAG = (
-    r"--(?!no-)[\w\-]{0,40}?(?:password|passwd|passphrase|(?<!by)(?<!com)pass"
-    r"|masterauth|token|secret|(?:api|access|secret)[_\-]?key)"
+    r"--(?!no-)[\w.\-]{0,80}?(?:password|passwd|passphrase|(?<!by)(?<!com)pass"
+    r"|masterauth|token|secret|(?:api|access|secret|private|encryption|auth|master)[_\-]?key)"
 )
 _FLAG_RE = re.compile(
     rf"(?i)(?:^|(?<=[\s\"'\[,(])){_SECRET_FLAG}"
@@ -120,6 +120,8 @@ _URL_CREDS_RE = re.compile(
     r"|(?:gh[a-z]_|github_pat_|gl[a-z]{1,8}-)[^/\s:@]+"
     rf"|(?!{_KEPT}@)[^/\s:@]{{20,}})@"
 )
+# A Go MySQL DSN has no scheme: `user:pass@tcp(host:3306)/db`, `user:pass@(host)/`.
+_GO_DSN_RE = re.compile(r"(?<![\w.\-])([\w.\-]{1,64}):[^\s\"']{1,256}?@(?=(?:tcp6?|unix)?\()")
 # `user:$apr1$…` / `user:$$2y$$…` (basic-auth users in a Traefik label).
 _HTPASSWD_RE = re.compile(
     r"(?<=:)(?:\${1,2}(?:apr1|2[abxy]|[156])\${1,2}[\w./$]{16,}|\{SHA\}[\w+/=]{16,})"
@@ -142,6 +144,7 @@ def redact_secrets(text: str) -> str:
 def _redact_shapes(value: str) -> str:
     """The generic pass: URL credentials, ``--password`` flags, ``k=v`` pairs."""
     value = _URL_CREDS_RE.sub(f"://{REDACTED}@", value)
+    value = _GO_DSN_RE.sub(rf"\1:{REDACTED}@", value)
     value = _HTPASSWD_RE.sub(REDACTED, value)
     value = _mask_flags(value)
     value = _mask_after(_QUOTED_KEY_RE, _QUOTED_KEY_VALUE_RE, value)
@@ -358,6 +361,139 @@ def redact_env_strings(items: list[Any]) -> list[Any]:
         else:
             out.append(item)
     return out
+
+
+# --- Docker objects (container / image / volume / network / service inspect) ---
+#
+# Docker's JSON is walked by field name: only fields that hold user-supplied text
+# are touched, so ids, paths and binds like `/opt/secrets:/run/secrets` survive.
+_ARGUMENT_FIELDS = frozenset({"Cmd", "Entrypoint", "Args", "Command", "Test", "OnBuild"})
+_COMMAND_PAIRS = (("Entrypoint", "Cmd"), ("Command", "Args"))  # run as one command
+_NAMED_VALUE_FIELDS = frozenset({"Labels", "Options", "DriverOpts", "Annotations", "Status"})
+_FREE_TEXT_FIELDS = frozenset({"Output", "Error"})  # health check log, State.Error
+_SECRET_FLAG_ITEM_RE = re.compile(rf"(?is){_SECRET_FLAG}(?:=(?P<value>.*))?")
+_ASSIGNMENT_RE = re.compile(r"(?P<name>[A-Za-z_][\w.\-]{0,255})=(?P<value>.*)", re.DOTALL)
+_SHELL_SCRIPT_FLAG_RE = re.compile(r"-[a-z]{0,8}c")  # sh -c, bash -lc
+# A comma inside a mount option's value is written twice.
+_MOUNT_OPTION_SEP_RE = re.compile(r"(?<!,),(?!,)")
+
+
+def redact_args(items: list[Any]) -> list[Any]:
+    """Redact a command given as an argument list.
+
+    A secret flag and its value are separate items there
+    (``["redis-server", "--requirepass", "hunter2"]``).
+    """
+    out: list[Any] = []
+    flag_pending = False
+    previous: Any = None
+    for item in items:
+        # What follows `sh -c` is a script, not one word.
+        is_script = isinstance(previous, str) and _SHELL_SCRIPT_FLAG_RE.fullmatch(previous)
+        previous = item
+        if not isinstance(item, str):
+            out.append(item)
+            continue
+        if flag_pending and not item.startswith("--"):
+            out.append(_mask_value("", item))
+            flag_pending = False
+            continue
+        # Go programs take long flags with a single dash too.
+        flag = item if item.startswith("--") else f"-{item}"
+        secret_flag = _SECRET_FLAG_ITEM_RE.fullmatch(flag)
+        flag_pending = secret_flag is not None and secret_flag["value"] is None
+        assignment = None if is_script else _ASSIGNMENT_RE.fullmatch(item)
+        if secret_flag is not None and secret_flag["value"] is not None:
+            # The item is one word, so spaces in it belong to the value.
+            out.append(f"{item.partition('=')[0]}={_mask_value('', secret_flag['value'])}")
+        elif assignment is not None:
+            name, value = assignment["name"], assignment["value"]
+            out.append(f"{name}={redact_env_value(name, value)}")
+        else:
+            out.append(_redact_shapes(item))
+    return out
+
+
+def _is_sensitive_key(name: str) -> bool:
+    """:func:`is_sensitive_env_name` for a dotted label or driver option.
+
+    The short words count in the last component only: in
+    ``traefik.http.routers.auth.rule`` "auth" is just the router's name.
+    Docker's own labels (``com.docker.compose.config-hash``) hold no credentials.
+    """
+    lowered = name.lower()
+    if lowered.startswith("com.docker."):
+        return False
+    return any(sub in lowered for sub in _SENSITIVE_NAME_SUBSTRINGS) or is_sensitive_env_name(
+        lowered.rsplit(".", 1)[-1]
+    )
+
+
+def _redact_mount_options(value: str) -> str:
+    """``addr=nas,username=u,password=x``: the ``o`` option of a network volume."""
+    out: list[str] = []
+    for option in _MOUNT_OPTION_SEP_RE.split(value):
+        name, sep, inner = option.partition("=")
+        out.append(f"{name}={redact_env_value(name, inner)}" if sep else _redact_shapes(option))
+    return ",".join(out)
+
+
+def redact_named_values(values: dict[str, Any]) -> dict[str, Any]:
+    """Redact a ``{name: value}`` map: labels, driver options, log options."""
+    out: dict[str, Any] = {}
+    for name, value in values.items():
+        if not isinstance(value, str):
+            out[name] = redact_docker_object(value)
+        elif name == "o":
+            out[name] = _redact_mount_options(value)
+        elif _is_sensitive_key(name):
+            # Under a plainly sensitive name: a dotted one would be judged anew there.
+            out[name] = redact_env_value("secret", value)
+        else:
+            out[name] = _redact_shapes(value)
+    return out
+
+
+def redact_docker_object(value: Any) -> Any:
+    """Copy of a Docker inspect body with credential-looking values masked.
+
+    Covers environment lists, commands and health checks, labels, driver and
+    log options, and the output of failed health checks, wherever they occur.
+    """
+    if isinstance(value, list):
+        return [redact_docker_object(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    out: dict[str, Any] = {}
+    for key, item in value.items():
+        if key == "Env" and isinstance(item, list):
+            out[key] = redact_env_strings(item)
+        elif key in _ARGUMENT_FIELDS and isinstance(item, list):
+            out[key] = redact_args(item)
+        elif key in _NAMED_VALUE_FIELDS and isinstance(item, dict):
+            out[key] = redact_named_values(item)
+        elif key == "LogConfig" and isinstance(item, dict) and isinstance(item.get("Config"), dict):
+            out[key] = {**item, "Config": redact_named_values(item["Config"])}
+        elif key in _FREE_TEXT_FIELDS and isinstance(item, str):
+            out[key] = redact_secrets(item)
+        else:
+            out[key] = redact_docker_object(item)
+    for first, second in _COMMAND_PAIRS:
+        head, tail = value.get(first), value.get(second)
+        if isinstance(head, list) and isinstance(tail, list):
+            # A flag may end the first list and have its value in the second.
+            command = redact_args(head + tail)
+            out[first], out[second] = command[: len(head)], command[len(head) :]
+    return out
+
+
+def inspect_response(data: Any, reveal_env: bool) -> str:
+    """The JSON answer of an inspect tool, masked unless ``reveal_env``."""
+    if not reveal_env:
+        data = redact_docker_object(data)
+        if isinstance(data, dict):
+            data["env_redacted"] = True
+    return json.dumps(data, indent=2, ensure_ascii=False)
 
 
 def _indent(line: str) -> int:

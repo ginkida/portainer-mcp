@@ -13,8 +13,10 @@ from mcp.server.fastmcp import FastMCP
 from ..client import PortainerClient, get_client
 from ..config import get_config
 from ..errors import (
+    _URL_CREDS_RE,
     REDACTED,
     PortainerResponseError,
+    _redact_shapes,
     error_response,
     redact_compose_text,
     redact_env_pairs,
@@ -151,11 +153,45 @@ async def _settle_deployment(client: PortainerClient, stack: Any, deadline: floa
     return stack
 
 
-def _public_stack(stack: dict[str, Any]) -> dict[str, Any]:
+# Scheme and authority of a string that is nothing but a URL, and the rest.
+_URL_AUTHORITY_RE = re.compile(r"([a-z][a-z0-9+.-]*://[^\s/?#]*)(\S*)", re.IGNORECASE)
+
+
+def _redact_stack_metadata(value: Any) -> Any:
+    """Mask URL credentials in GitConfig.URL and other nested stack fields."""
+    if isinstance(value, dict):
+        return {key: _redact_stack_metadata(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_stack_metadata(item) for item in value]
+    if isinstance(value, str) and "://" in value:
+        return _redact_url(value)
+    return value
+
+
+def _redact_url(value: str) -> str:
+    """Mask an address without taking ``git-secrets:8443`` for a secret."""
+    match = _URL_AUTHORITY_RE.fullmatch(value)
+    if match is None:
+        return _redact_shapes(value)
+    return _URL_CREDS_RE.sub(f"://{REDACTED}@", match[1]) + _redact_shapes(match[2])
+
+
+def _public_stack(stack: dict[str, Any], *, reveal_env: bool = False) -> dict[str, Any]:
     """Portainer's stack object with credentials masked and Status named."""
     out = dict(stack)
-    if isinstance(out.get("Env"), list):
-        out["Env"] = redact_env_pairs(out["Env"])
+    git = out.get("GitConfig")
+    if isinstance(git, dict) and isinstance(git.get("Authentication"), dict):
+        auth = {k: v for k, v in git["Authentication"].items() if k != "Password"}
+        out["GitConfig"] = {**git, "Authentication": auth}
+    if not reveal_env:
+        for key, value in out.items():
+            if key == "Env" and isinstance(value, list):
+                out[key] = redact_env_pairs(value)
+            else:
+                out[key] = _redact_stack_metadata(value)
+        auto_update = out.get("AutoUpdate")
+        if isinstance(auto_update, dict) and auto_update.get("Webhook"):
+            auto_update["Webhook"] = REDACTED
     history = out.get("DeploymentStatus")
     if isinstance(history, list):
         out["DeploymentStatus"] = [
@@ -247,7 +283,9 @@ def register(mcp: FastMCP) -> None:
 
         Credential-looking values (stack Env variables named like *PASSWORD,
         *SECRET, *TOKEN, *KEY, ... and inline environment values in the
-        compose file) are masked as [REDACTED] unless reveal_env=true.
+        compose file), Git URL credentials and the redeploy webhook are
+        masked as [REDACTED] unless reveal_env=true. The separate Git
+        authentication password is always omitted.
         Always inspect with reveal_env=true before resending the compose
         file through portainer_stack_update — a masked file is rejected.
 
@@ -282,12 +320,8 @@ def register(mcp: FastMCP) -> None:
             file_error = redact_secrets(
                 f"HTTP {exc.response.status_code}: {exc.response.text[:500]}"
             )
-        env = stack.get("Env")
-        stack = _public_stack(stack)
-        if reveal_env:
-            if env is not None:
-                stack["Env"] = env
-        elif content is not None:
+        stack = _public_stack(stack, reveal_env=reveal_env)
+        if not reveal_env and content is not None:
             content = redact_compose_text(content)
         stack["ComposeFileContent"] = content
         if file_error is not None:
