@@ -9,7 +9,14 @@ from mcp.server.fastmcp import FastMCP
 
 from ..client import get_client
 from ..config import get_config
-from ..errors import resolve_endpoint, tool_error_handler, validate_filter
+from ..errors import (
+    inspect_response,
+    redact_docker_object,
+    redact_named_values,
+    resolve_endpoint,
+    tool_error_handler,
+    validate_filter,
+)
 from .hints import DESTROY, ENSURE, READ
 
 logger = logging.getLogger(__name__)
@@ -58,7 +65,7 @@ def register(mcp: FastMCP) -> None:
                 "mountpoint": v.get("Mountpoint"),
                 "scope": v.get("Scope"),
                 "created_at": v.get("CreatedAt"),
-                "labels": v.get("Labels") or {},
+                "labels": redact_named_values(v.get("Labels") or {}),
             })
         return json.dumps(result, indent=2, ensure_ascii=False)
 
@@ -67,12 +74,17 @@ def register(mcp: FastMCP) -> None:
     async def portainer_volume_inspect(
         volume_name: str,
         endpoint_id: int | None = None,
+        reveal_env: bool = False,
     ) -> str:
         """Get detailed information about a Docker volume.
+
+        Credential-looking values in its driver options (a network share's
+        password) and labels are masked as [REDACTED] unless reveal_env=true.
 
         Args:
             volume_name: Volume name
             endpoint_id: Target endpoint ID (uses default if omitted)
+            reveal_env: Return credential values unmasked (default false)
         """
         _validate_volume_name(volume_name)
         client = get_client()
@@ -81,7 +93,7 @@ def register(mcp: FastMCP) -> None:
         data = await client.get(
             f"/api/endpoints/{eid}/docker/volumes/{volume_name}",
         )
-        return json.dumps(data, indent=2, ensure_ascii=False)
+        return inspect_response(data, reveal_env)
 
     @mcp.tool(**ENSURE)
     @tool_error_handler
@@ -112,7 +124,7 @@ def register(mcp: FastMCP) -> None:
             json=body,
         )
         if data:
-            return json.dumps(data, indent=2, ensure_ascii=False)
+            return json.dumps(redact_docker_object(data), indent=2, ensure_ascii=False)
         return json.dumps(
             {"status": "created", "name": name}, indent=2, ensure_ascii=False
         )

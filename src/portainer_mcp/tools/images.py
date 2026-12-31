@@ -15,6 +15,7 @@ from ..config import get_config
 from ..errors import (
     error_response,
     http_error_detail,
+    inspect_response,
     resolve_endpoint,
     tool_error_handler,
     validate_id,
@@ -273,6 +274,14 @@ def portainer_registry_auth_header(registry_id: int) -> str:
     return base64.b64encode(json.dumps({"registryId": registry_id}).encode()).decode("ascii")
 
 
+def _public_registry_url(url: Any) -> Any:
+    """Portainer's Registry.URL is free text and may carry ``user:pass@``."""
+    if not isinstance(url, str):
+        return url
+    scheme, sep, rest = url.rpartition("://")
+    return scheme + sep + rest.rpartition("@")[2]
+
+
 def _validate_registry_auth(auth: str) -> None:
     if len(auth) > 8192 or not _REGISTRY_AUTH_RE.fullmatch(auth):
         raise ValueError(
@@ -345,12 +354,17 @@ def register(mcp: FastMCP) -> None:
     async def portainer_image_inspect(
         image_id: str,
         endpoint_id: int | None = None,
+        reveal_env: bool = False,
     ) -> str:
         """Get detailed information about a Docker image.
+
+        Credential-looking values in its environment, command and labels are
+        masked as [REDACTED] unless reveal_env=true.
 
         Args:
             image_id: Image ID or name:tag
             endpoint_id: Target endpoint ID (uses default if omitted)
+            reveal_env: Return credential values unmasked (default false)
         """
         _validate_image_ref(image_id)
         client = get_client()
@@ -360,7 +374,7 @@ def register(mcp: FastMCP) -> None:
         data = await client.get(
             f"/api/endpoints/{eid}/docker/images/{safe_id}/json",
         )
-        return json.dumps(data, indent=2, ensure_ascii=False)
+        return inspect_response(data, reveal_env)
 
     @mcp.tool(**PULL)
     @tool_error_handler
@@ -500,7 +514,7 @@ def register(mcp: FastMCP) -> None:
             result.append({
                 "id": r.get("Id"),
                 "name": r.get("Name"),
-                "url": r.get("URL"),
+                "url": _public_registry_url(r.get("URL")),
                 "type": r.get("Type"),
                 "type_name": _REGISTRY_TYPES.get(r.get("Type"), "unknown"),
                 "authentication": bool(r.get("Authentication")),

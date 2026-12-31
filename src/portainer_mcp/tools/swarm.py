@@ -19,7 +19,8 @@ from ..config import get_config
 from ..errors import (
     _MAX_REDACT_CHARS,
     PortainerResponseError,
-    redact_env_strings,
+    inspect_response,
+    redact_named_values,
     redact_secrets,
     resolve_endpoint,
     tool_error_handler,
@@ -156,6 +157,12 @@ def _is_cron(spec: dict[str, Any]) -> bool:
     return str(labels.get(_CRON_ENABLE_LABEL, "")).lower() == "true"
 
 
+def _task_error(status: dict[str, Any]) -> Any:
+    """``Status.Err``: it may quote the command or the mount options that failed."""
+    error = status.get("Err")
+    return redact_secrets(error) if isinstance(error, str) else error
+
+
 def _task_summary(task: dict[str, Any], hostnames: dict[str, str]) -> dict[str, Any]:
     status = task.get("Status") or {}
     container_status = status.get("ContainerStatus") or {}
@@ -170,7 +177,7 @@ def _task_summary(task: dict[str, Any], hostnames: dict[str, str]) -> dict[str, 
         "desired_state": task.get("DesiredState"),
         "state": status.get("State"),
         "message": status.get("Message"),
-        "error": status.get("Err"),
+        "error": _task_error(status),
         "timestamp": status.get("Timestamp"),
         "container_id": _short(container_status.get("ContainerID")),
         "exit_code": container_status.get("ExitCode"),
@@ -439,7 +446,7 @@ def _service_summary(
         summary["last_run_at"] = status.get("Timestamp")
         summary["last_run_state"] = status.get("State")
         summary["last_run_exit_code"] = (status.get("ContainerStatus") or {}).get("ExitCode")
-        summary["last_run_error"] = status.get("Err")
+        summary["last_run_error"] = _task_error(status)
     elif not mode.endswith("-job"):
         outdated = sum(1 for t in running if not _runs_current_spec(svc, t))
         if outdated:
@@ -517,18 +524,6 @@ def _service_report(
     report["healthy"] = healthy
     report["recent_task_errors"] = [_task_summary(t, hostnames) for t in failures]
     return report
-
-
-def _redact_service(svc: dict[str, Any]) -> dict[str, Any]:
-    """Mask credential-looking Env values in Spec and PreviousSpec."""
-    for key in ("Spec", "PreviousSpec"):
-        spec = svc.get(key)
-        if not isinstance(spec, dict):
-            continue
-        container_spec = (spec.get("TaskTemplate") or {}).get("ContainerSpec")
-        if isinstance(container_spec, dict) and isinstance(container_spec.get("Env"), list):
-            container_spec["Env"] = redact_env_strings(container_spec["Env"])
-    return svc
 
 
 async def _nodes(client: PortainerClient, eid: int) -> list[dict[str, Any]]:
@@ -905,8 +900,8 @@ def register(mcp: FastMCP) -> None:
     ) -> str:
         """Get the full Swarm service definition (spec, update status, endpoint).
 
-        Credential-looking environment values in the container spec are
-        masked as [REDACTED] unless reveal_env=true.
+        Credential-looking values in the environment, command, labels and
+        driver options are masked as [REDACTED] unless reveal_env=true.
 
         Args:
             service_id: Service ID or name (e.g. "arena-etl_backend")
@@ -920,10 +915,7 @@ def register(mcp: FastMCP) -> None:
         svc = await client.get(f"/api/endpoints/{eid}/docker/services/{service_id}")
         if not isinstance(svc, dict):
             raise ValueError(f"Service {service_id!r} not found or returned no data")
-        if not reveal_env:
-            svc = _redact_service(svc)
-            svc["env_redacted"] = True
-        return json.dumps(svc, indent=2, ensure_ascii=False)
+        return inspect_response(svc, reveal_env)
 
     @mcp.tool(**READ)
     @tool_error_handler
@@ -1340,7 +1332,7 @@ def register(mcp: FastMCP) -> None:
                     "engine_version": (desc.get("Engine") or {}).get("EngineVersion"),
                     "cpus": round((resources.get("NanoCPUs") or 0) / 1_000_000_000, 1),
                     "memory_gb": round((resources.get("MemoryBytes") or 0) / 1_073_741_824, 1),
-                    "labels": spec.get("Labels") or {},
+                    "labels": redact_named_values(spec.get("Labels") or {}),
                 }
             )
         return json.dumps(result, indent=2, ensure_ascii=False)
@@ -1363,7 +1355,7 @@ def register(mcp: FastMCP) -> None:
                 {
                     "id": _short(o.get("ID")),
                     "name": spec.get("Name"),
-                    "labels": spec.get("Labels") or {},
+                    "labels": redact_named_values(spec.get("Labels") or {}),
                     "created_at": o.get("CreatedAt"),
                     "updated_at": o.get("UpdatedAt"),
                 }

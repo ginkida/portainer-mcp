@@ -21,6 +21,7 @@ from ..config import get_config
 from ..errors import (
     _MAX_REDACT_CHARS,
     PortainerResponseError,
+    inspect_response,
     redact_secrets,
     resolve_endpoint,
     tool_error_handler,
@@ -911,13 +912,18 @@ def register(mcp: FastMCP) -> None:
         container_id: str,
         endpoint_id: int | None = None,
         node: str | None = None,
+        reveal_env: bool = False,
     ) -> str:
         """Get detailed information about a container.
+
+        Credential-looking values in its environment, command, labels and log
+        options are masked as [REDACTED] unless reveal_env=true.
 
         Args:
             container_id: Container ID or name
             endpoint_id: Target endpoint ID (uses default if omitted)
             node: Swarm node running the container (`node` in containers_list)
+            reveal_env: Return credential values unmasked (default false)
         """
         _validate_container_id(container_id)
         client = get_client()
@@ -927,7 +933,7 @@ def register(mcp: FastMCP) -> None:
             f"/api/endpoints/{eid}/docker/containers/{container_id}/json",
             headers=_node_headers(node),
         )
-        return json.dumps(data, indent=2, ensure_ascii=False)
+        return inspect_response(data, reveal_env)
 
     @mcp.tool(**ENSURE)
     @tool_error_handler
