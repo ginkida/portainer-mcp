@@ -1101,9 +1101,10 @@ def register(mcp: FastMCP) -> None:
             replicas: New replica count (replicated services only)
             force_restart: Re-create all tasks even if the spec is unchanged
                 (`docker service update --force`)
-            registry_id: ID of a Portainer-configured registry whose stored
-                credentials the nodes should use to pull the image
-                (auto-detected from the image host when omitted; 0 = none)
+            registry_id: ID of a registry on this endpoint matching the host
+                and repository path of the new image, or the current image
+                if omitted. Omit for automatic selection on image changes
+                or pass 0 for anonymous.
             endpoint_id: Target endpoint ID (uses default if omitted)
         """
         _validate_service_id(service_id)
@@ -1129,12 +1130,17 @@ def register(mcp: FastMCP) -> None:
             )
         headers: dict[str, str] = {}
         credentials = "none"
+        task_template = spec.setdefault("TaskTemplate", {})
         if image is not None or registry_id is not None:
-            # Only an image change needs registry credentials (force/scale
-            # keep the digest pinned in the spec); an explicit id is honoured
-            # either way (no host matching happens without an image).
+            # A restart or scale keeps the pinned image. Never interpret a
+            # missing image as a short Docker Hub name.
+            target_image = image
+            if image is None and registry_id != ANONYMOUS_REGISTRY:
+                target_image = (task_template.get("ContainerSpec") or {}).get("Image")
+                if not isinstance(target_image, str) or not target_image:
+                    raise ValueError("Cannot verify registry_id without a service image")
             headers, registry_id, credentials = await registry_auth_headers(
-                client, eid, image or "", registry_id
+                client, eid, target_image or "", registry_id
             )
             if image is not None and credentials.startswith(CRED_AMBIGUOUS):
                 # Several stored credentials fit and we must not guess: a
@@ -1149,7 +1155,6 @@ def register(mcp: FastMCP) -> None:
 
         changes: dict[str, Any] = {}
         force = force_restart
-        task_template = spec.setdefault("TaskTemplate", {})
         if image is not None:
             container_spec = task_template.setdefault("ContainerSpec", {})
             changes["image"] = {"from": container_spec.get("Image"), "to": image}

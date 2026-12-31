@@ -13,6 +13,7 @@ from mcp.server.fastmcp import FastMCP
 from ..client import PortainerClient, get_client
 from ..config import get_config
 from ..errors import (
+    PortainerResponseError,
     error_response,
     http_error_detail,
     inspect_response,
@@ -152,16 +153,51 @@ def _registry_path(reg: dict[str, Any]) -> str:
 
 def _image_path(image: str, host: str) -> str:
     """The image's repository path on its registry, without tag and digest."""
-    first, _, rest = _IMAGE_SUFFIX_RE.sub("", image).partition("/")
+    first, sep, rest = _IMAGE_SUFFIX_RE.sub("", image).partition("/")
     if host != _DOCKER_HUB:
         return rest.lower()
     # On Docker Hub the host is optional, and official images live in library/.
-    path = rest if "." in first else f"{first}/{rest}".strip("/")
+    path = rest if sep and "." in first else f"{first}/{rest}".strip("/")
     return (path if "/" in path else f"library/{path}").lower()
 
 
 def _is_under(path: str, image_path: str) -> bool:
     return not path or image_path == path or image_path.startswith(path + "/")
+
+
+async def _verify_registry_id(
+    client: PortainerClient, eid: int, image: str, registry_id: int
+) -> None:
+    """An explicit id may resolve a tie, but must still cover the target image."""
+    try:
+        registries = await client.get(f"/api/endpoints/{eid}/registries")
+    except (httpx.HTTPError, PortainerResponseError, ValueError) as exc:
+        raise ValueError(
+            f"Cannot verify registry_id={registry_id}: registry listing failed on endpoint {eid}"
+        ) from exc
+    if not isinstance(registries, list):
+        raise ValueError(f"Cannot verify registry_id={registry_id}: unexpected registry listing")
+    matches = [
+        reg
+        for reg in registries
+        if isinstance(reg, dict) and type(reg.get("Id")) is int and reg["Id"] == registry_id
+    ]
+    if len(matches) != 1:
+        raise ValueError(f"Cannot identify registry_id={registry_id} on endpoint {eid}")
+
+    reg = matches[0]
+    reg_host = _registry_host(reg.get("URL"))
+    if reg_host in _DOCKER_HUB_HOSTS or (
+        reg.get("Type") == _DOCKERHUB_REGISTRY_TYPE and not reg.get("URL")
+    ):
+        reg_host = _DOCKER_HUB
+    host = image_registry_host(image)
+    if not reg_host or reg_host != host:
+        raise ValueError(
+            f"registry_id={registry_id} has host {reg_host!r}, but the image host is {host!r}"
+        )
+    if not _is_under(_registry_path(reg), _image_path(image, host)):
+        raise ValueError(f"registry_id={registry_id} does not cover the image path on {host!r}")
 
 
 async def match_registry_id(
@@ -245,6 +281,7 @@ async def registry_auth_headers(
         return {"X-Registry-Auth": _EMPTY_AUTH_HEADER}, None, CRED_ANONYMOUS
     if registry_id is not None:
         validate_id(registry_id, "registry_id")
+        await _verify_registry_id(client, eid, image, registry_id)
         headers = {"X-Registry-Auth": portainer_registry_auth_header(registry_id)}
         return headers, registry_id, CRED_EXPLICIT_ID
     if registry_auth is not None:
@@ -261,8 +298,9 @@ def registry_hint(registry_id: int | None, credentials: str) -> str:
     how to change that — a stale stored token or a denied listing otherwise
     surfaces as a bare "unauthorized"."""
     return (
-        f" [registry_id={registry_id}, credentials={credentials}; pass registry_id "
-        f"explicitly or registry_id={ANONYMOUS_REGISTRY} to pull anonymously]"
+        f" [registry_id={registry_id}, credentials={credentials}; pass the "
+        f"registry_id that covers this image (the registry list must be "
+        f"readable) or registry_id={ANONYMOUS_REGISTRY} to pull anonymously]"
     )
 
 
@@ -288,6 +326,17 @@ def _validate_registry_auth(auth: str) -> None:
             "Invalid registry_auth: expected base64-encoded JSON "
             "({\"username\":..,\"password\":..,\"serveraddress\":..})"
         )
+    # This goes to the same proxy as the stored-id header. Only registry_id
+    # may select stored credentials, after the image check above.
+    try:
+        padded = auth + "=" * (-len(auth) % 4)
+        payload = json.loads(base64.b64decode(padded, altchars=b"-_", validate=True))
+    except (ValueError, RecursionError):
+        raise ValueError("Invalid registry_auth: expected base64-encoded JSON") from None
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid registry_auth: expected a JSON object")
+    if any(key.casefold() == "registryid" for key in payload):
+        raise ValueError("Use registry_id to select a stored registry instead of registry_auth")
 
 
 def _scan_pull_stream(text: str) -> list[str]:
@@ -398,9 +447,9 @@ def register(mcp: FastMCP) -> None:
         Args:
             image_name: Image name (e.g. 'nginx', 'ghcr.io/org/app')
             tag: Image tag (default 'latest')
-            registry_id: ID of a registry configured in Portainer whose
-                stored credentials should be used (auto-detected from the
-                image host when omitted; 0 = pull anonymously)
+            registry_id: ID of a registry on this endpoint matching the
+                image host and repository path. The registry list must be
+                readable. Omit for automatic selection or pass 0 for anonymous.
             registry_auth: Base64-encoded JSON
                 ({"username":..,"password":..,"serveraddress":..})
                 forwarded as X-Registry-Auth for a registry not configured

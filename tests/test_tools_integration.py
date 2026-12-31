@@ -1391,7 +1391,7 @@ async def test_logs_grep_bad_since_rejected_before_request() -> None:
 async def test_image_pull_registry_id_builds_portainer_header() -> None:
     mcp = FastMCP("t")
     images.register(mcp)
-    fake = _PullHeaderClient(b'{"status":"ok"}\n')
+    fake = _RegistryPullClient([{"Id": 3, "URL": "reg.local", "Authentication": True}])
     client_mod._client = fake  # type: ignore[assignment]
     body = json.loads(
         _text(
@@ -1927,11 +1927,21 @@ async def test_image_pull_explicit_registry_id_and_failed_lookup() -> None:
             )
         )
     )
-    assert body["registry_id"] == 9 and body["credentials"] == "portainer"
-    assert fake.registry_calls == 0  # explicit id: no lookup
-    # A failing registry listing degrades to an anonymous pull, not an error.
+    assert body["error"] == "Validation error"
+    assert "reg.noauth.example" in body["details"] and "reg.ginkida.dev" in body["details"]
+    assert fake.registry_calls == 1 and fake.headers is None
+    # Only automatic selection falls back to an anonymous pull on a failed listing.
     broken = _RegistryPullClient(httpx.ConnectError("boom"))
     client_mod._client = broken  # type: ignore[assignment]
+    body = json.loads(
+        _text(
+            await mcp.call_tool(
+                "portainer_image_pull", {"image_name": "reg.ginkida.dev/x/app", "registry_id": 3}
+            )
+        )
+    )
+    assert body["error"] == "Validation error" and "registry_id" in body["details"]
+    assert broken.headers is None
     body = json.loads(
         _text(await mcp.call_tool("portainer_image_pull", {"image_name": "reg.ginkida.dev/x/app"}))
     )

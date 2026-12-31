@@ -70,8 +70,9 @@ services (cron: true) rest at 0 replicas — judge them by last_run_state, not b
 - Registry credentials come from Portainer, never from the user: image_pull and \
 service_update pick the configured registry matching the image host automatically \
 (the result's credentials field says which); pass registry_id explicitly when the \
-label reports an ambiguous host, or registry_id=0 to pull anonymously when a stored \
-token is stale. Never ask for registry passwords.
+label reports an ambiguous host. The ID must match the image host and registry URL \
+path on that endpoint. Use registry_id=0 to pull anonymously when a stored token \
+is stale. Never ask for registry passwords.
 """
 
 READ_ONLY_INSTRUCTIONS = """\
